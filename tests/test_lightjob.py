@@ -54,8 +54,6 @@ def git(args, cwd):
 
 
 class JobCase(unittest.TestCase):
-    """Builds a throwaway repository with a spec, a state directory and a worker per test."""
-
     gate_lines = [GATE_ANSWER]
 
     def setUp(self):
@@ -83,7 +81,6 @@ class JobCase(unittest.TestCase):
         return make_spec(self.gate_lines)
 
     def delivery(self, files, notes="# Notes\n\nBuilt answer().\n", extra_commit=None):
-        """Clone the repo as a worker, commit files, and write a delivery directory."""
         self.rounds += 1
         worker = self.base / f"worker{self.rounds}"
         git(["clone", "--quiet", str(self.repo), str(worker)], self.base)

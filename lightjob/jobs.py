@@ -1,5 +1,3 @@
-"""The six tools: post, deliver, judge, verdict, pay and status."""
-
 import shutil
 import subprocess
 import tarfile
@@ -30,7 +28,6 @@ class Lightjob:
     def __init__(self, root):
         self.store = Store(root)
 
-    # job_post
 
     def post(self, spec, repo, commit, bounty, title):
         title = _text(title, "title")
@@ -103,7 +100,6 @@ class Lightjob:
                 "commit the spec and post that commit, or restore the file"
             )
 
-    # job_deliver
 
     def deliver(self, job_id, directory):
         job = self.store.load_job(str(job_id))
@@ -135,7 +131,6 @@ class Lightjob:
         self.store.save_job(job)
         return {"job": job["id"], "delivery": delivery}
 
-    # job_judge
 
     def judge(self, job_id):
         job = self.store.load_job(str(job_id))
@@ -184,7 +179,6 @@ class Lightjob:
         report["path"] = str(report_path)
         return report
 
-    # job_verdict
 
     def verdict(self, job_id, passed, reason, answers):
         job = self.store.load_job(str(job_id))
@@ -251,7 +245,6 @@ class Lightjob:
             checked[answer["id"]] = {"accept": answer["accept"], "why": why.strip()}
         return checked
 
-    # job_pay
 
     def pay(self, job_id):
         job = self.store.load_job(str(job_id))
@@ -274,7 +267,6 @@ class Lightjob:
         self.store.save_job(job)
         return payment
 
-    # job_status
 
     def status(self, job_id=None):
         if job_id is None:

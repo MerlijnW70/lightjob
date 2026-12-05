@@ -5,10 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "lightjob"
 version = "0.1.0"
-description = "A minimal MCP server for small build jobs with a strict judge"
-readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
 
 [project.scripts]
 lightjob = "lightjob.server:main"

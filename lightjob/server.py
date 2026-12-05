@@ -1,5 +1,3 @@
-"""A stdio MCP server: newline-delimited JSON-RPC 2.0 on stdin and stdout."""
-
 import argparse
 import json
 import sys
@@ -138,7 +136,6 @@ def error_content(message):
 
 
 def handle(app, message):
-    """Return the response to one JSON-RPC message, or None for a notification."""
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or "method" not in message:
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
     if "id" not in message:

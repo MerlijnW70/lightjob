@@ -1,5 +1,3 @@
-"""The strict judge: apply the patches to a fresh or warm clone, check scope, run the gate, scan for shortcuts."""
-
 import os
 import re
 import signal
@@ -30,7 +28,6 @@ JUDGE_IDENTITY = ["-c", "user.name=lightjob judge", "-c", "user.email=judge@ligh
 
 
 def git(args, cwd, check=True):
-    """Run git without a terminal or stdin; return the completed process with text output."""
     proc = subprocess.run(
         ["git", "-c", "core.quotePath=false", *args],
         cwd=cwd,
@@ -45,7 +42,6 @@ def git(args, cwd, check=True):
 
 
 def fenced_block(text, name):
-    """Return the lines of the fenced block ```name in text, or None when it is absent."""
     text = text.replace("\r\n", "\n")
     match = re.search(r"^```" + re.escape(name) + r"[ \t]*\n(.*?)^```[ \t]*$", text, re.M | re.S)
     if match is None:
@@ -55,8 +51,6 @@ def fenced_block(text, name):
 
 @dataclass
 class GateSpec:
-    """What the spec says about judging: scope, gate commands and the options of the gate block."""
-
     scope: list
     commands: list
     timeout: float = DEFAULT_TIMEOUT
@@ -70,7 +64,6 @@ ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def parse_spec(text):
-    """Return the GateSpec of the spec text: its scope globs, gate commands and gate options."""
     scope = fenced_block(text, "lightjob-scope")
     gate = fenced_block(text, "lightjob-gate")
     if not scope:
@@ -114,7 +107,6 @@ def parse_spec(text):
 
 
 def parse_env(text):
-    """Return the variables of the optional ```lightjob-env block, one NAME=value per line."""
     lines = fenced_block(text, "lightjob-env")
     env = {}
     for line in lines or []:
@@ -129,7 +121,6 @@ def parse_env(text):
 
 
 def glob_regex(pattern):
-    """Translate a path glob: ** matches across '/', * and ? stay within one path segment."""
     out = []
     i = 0
     while i < len(pattern):
@@ -157,7 +148,6 @@ def outside_scope(paths, globs):
 
 
 def added_lines(diff):
-    """Yield (path, line number, text) for every added line of a unified diff with b/ prefixes."""
     path = None
     line_no = 0
     for line in diff.split("\n"):
@@ -179,7 +169,6 @@ def is_test_path(path):
 
 
 def shortcut_hits(diff):
-    """Return one hit per added line that holds a shortcut marker or skip wording near test code."""
     hits = []
     for path, line_no, text in added_lines(diff):
         markers = [m for m in SHORTCUT_MARKERS if m in text]
@@ -195,10 +184,6 @@ NO_DEVIATION = ("none", "nodeviations")
 
 
 def deviation_lines(notes):
-    """Every non-empty line under a heading named Deviations, up to the next heading.
-
-    A line that reads none or no deviations, ignoring case, punctuation and spaces, is left out.
-    """
     lines = []
     inside = False
     for line in notes.replace("\r\n", "\n").split("\n"):
@@ -223,7 +208,6 @@ def kill_tree(proc):
 
 
 def run_gate_command(command, cwd, timeout, log_path, env=None):
-    """Run one gate command through the shell, with env added to its environment; output goes to log_path."""
     options = {"env": {**os.environ, **(env or {})}}
     if os.name == "nt":
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -264,7 +248,6 @@ def run_gate_command(command, cwd, timeout, log_path, env=None):
 
 
 def unpack_delivery(tar_path, dest):
-    """Write the delivery's patches out of its tar; return (patch paths in order, notes text)."""
     patches = []
     notes = ""
     with tarfile.open(tar_path) as tar:
@@ -282,7 +265,6 @@ def unpack_delivery(tar_path, dest):
 
 
 def git_step(args, cwd):
-    """Run one git command for the clone's reset and return its command line and exit code."""
     proc = git(args, cwd=cwd, check=False)
     step = {"command": "git " + " ".join(args), "exit_code": proc.returncode}
     if proc.returncode != 0:
@@ -291,7 +273,6 @@ def git_step(args, cwd):
 
 
 def is_clone(path):
-    """True when path is the top of a git working tree."""
     if not (path / ".git").exists():
         return False
     top = git(["rev-parse", "--show-toplevel"], cwd=path, check=False)
@@ -304,7 +285,6 @@ def fresh_clone(repo, commit, clone):
 
 
 def reset_warm_clone(clone, commit, keep):
-    """Bring a reused clone back to the pinned commit; only paths matching keep survive the clean."""
     steps = [git_step(["am", "--abort"], clone)]
     steps.append(git_step(["checkout", "--quiet", "--force", "--detach", commit], clone))
     clean = ["clean", "-fdx", "--quiet"]
@@ -321,7 +301,6 @@ def reset_warm_clone(clone, commit, keep):
 
 
 def prepare_clone(job, gate, work, warm_root):
-    """Return (clone path, clone record): a reused warm clone, a new warm clone or a fresh one."""
     if not gate.warm:
         clone = work / "clone"
         fresh_clone(job["repo"], job["commit"], clone)
@@ -338,7 +317,6 @@ def prepare_clone(job, gate, work, warm_root):
 
 
 def prepare_siblings(job, gate, clone, reused):
-    """Clone each sibling repository next to the clone at its commit; a warm clone keeps its siblings."""
     records = []
     for sibling in gate.siblings:
         source = Path(sibling["path"])
@@ -370,7 +348,6 @@ def prepare_siblings(job, gate, clone, reused):
 
 
 def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root):
-    """Judge one delivery in a fresh or warm clone and return the report (without open item ids)."""
     gate = parse_spec(spec_text)
     env = parse_env(spec_text)
     work_root.mkdir(parents=True, exist_ok=True)

@@ -1,5 +1,3 @@
-"""State on disk: plain JSON files under one directory, written atomically."""
-
 import hashlib
 import json
 import os
@@ -9,7 +7,7 @@ from pathlib import Path
 
 
 class LightjobError(Exception):
-    """An error reported to the caller as an MCP tool result with isError true."""
+    pass
 
 
 def sha256_file(path):
@@ -25,7 +23,6 @@ def sha256_bytes(data):
 
 
 def write_atomic(path, data):
-    """Write bytes to a temporary file next to path, then rename it over path."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
@@ -51,8 +48,6 @@ def read_json(path):
 
 
 class Store:
-    """Paths and records under the state directory."""
-
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.jobs = self.root / "jobs"
