@@ -390,8 +390,8 @@ class CoverageOverBudgetTests(MutantJobCase):
                          {"made": 8, "killed": 0, "survived": 0, "uncovered": 0, "not_run": 8, "budget": 1})
         self.assertEqual({(m["verdict"], m["reason"]) for m in check["mutants"]}, {("not_run", "budget")})
         self.assertEqual(len(check["mutants"]), 8)
-        self.assertNotIn("coverage", check)
-        self.assertNotIn("skipped", check)
+        self.assertEqual(sorted(check), ["budget", "cached", "killed", "made", "mutants", "n", "not_run", "passed",
+                                         "seconds", "survived", "uncovered", "workers"])
         self.assertLess(check["seconds"], 3)
         self.assertTrue(check["passed"])
         self.assertEqual(report["open_items"], [])
