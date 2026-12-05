@@ -1,0 +1,313 @@
+"""The six tools: post, deliver, judge, verdict, pay and status."""
+
+import shutil
+import subprocess
+import tarfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import judge
+from .store import LightjobError, Store, read_json, sha256_bytes, sha256_file, write_atomic, write_json
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _number(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+        raise LightjobError(f"{name} must be a positive number, got {value!r}")
+    return value
+
+
+def _text(value, name):
+    if not isinstance(value, str) or not value.strip():
+        raise LightjobError(f"{name} must be a non-empty string")
+    return value.strip()
+
+
+class Lightjob:
+    def __init__(self, root):
+        self.store = Store(root)
+
+    # job_post
+
+    def post(self, spec, repo, commit, bounty, title):
+        title = _text(title, "title")
+        bounty = _number(bounty, "bounty")
+        repo_path = Path(_text(repo, "repo")).resolve()
+        if not repo_path.is_dir():
+            raise LightjobError(f"repo {repo_path} is not a directory; give the path of a git working tree")
+        top = judge.git(["rev-parse", "--show-toplevel"], cwd=repo_path, check=False)
+        if top.returncode != 0:
+            raise LightjobError(f"repo {repo_path} is not a git repository; give the path of a git working tree")
+        repo_path = Path(top.stdout.strip()).resolve()
+        resolved = judge.git(["rev-parse", "--verify", "--quiet", _text(commit, "commit") + "^{commit}"],
+                             cwd=repo_path, check=False)
+        if resolved.returncode != 0:
+            raise LightjobError(f"commit {commit!r} does not exist in {repo_path}; give a commit sha or ref")
+        sha = resolved.stdout.strip()
+
+        spec_path = Path(_text(spec, "spec"))
+        if not spec_path.is_absolute():
+            spec_path = repo_path / spec_path
+        spec_path = spec_path.resolve()
+        try:
+            rel = spec_path.relative_to(repo_path).as_posix()
+        except ValueError:
+            raise LightjobError(f"spec {spec_path} is not inside the repository {repo_path}") from None
+        if not spec_path.is_file():
+            raise LightjobError(f"spec {spec_path} is not a file")
+        blob = judge.git(["cat-file", "-e", f"{sha}:{rel}"], cwd=repo_path, check=False)
+        if blob.returncode != 0:
+            raise LightjobError(f"spec {rel} is not in commit {sha}; commit the spec, then post that commit")
+        self._spec_matches_commit(repo_path, sha, rel)
+        committed = self._committed_spec(repo_path, sha, rel)
+        judge.parse_spec(committed.decode("utf-8", errors="replace"))
+
+        job_id = self.store.new_job_id()
+        job = {
+            "id": job_id,
+            "title": title,
+            "bounty": bounty,
+            "repo": str(repo_path),
+            "commit": sha,
+            "spec": {
+                "path": str(spec_path),
+                "rel": rel,
+                "sha256": sha256_file(spec_path),
+                "commit_sha256": sha256_bytes(committed),
+            },
+            "created": now(),
+            "deliveries": [],
+            "verdicts": [],
+            "payment": None,
+        }
+        self.store.save_job(job)
+        return self.summary(job)
+
+    @staticmethod
+    def _committed_spec(repo, sha, rel):
+        proc = subprocess.run(["git", "show", f"{sha}:{rel}"], cwd=repo,
+                                    stdin=subprocess.DEVNULL, capture_output=True)
+        if proc.returncode != 0:
+            raise LightjobError(f"cannot read {rel} at {sha}: {proc.stderr.decode(errors='replace').strip()}")
+        return proc.stdout
+
+    @staticmethod
+    def _spec_matches_commit(repo, sha, rel):
+        diff = judge.git(["diff", "--quiet", sha, "--", rel], cwd=repo, check=False)
+        if diff.returncode != 0:
+            raise LightjobError(
+                f"the spec file {rel} on disk differs from its version in commit {sha}; "
+                "commit the spec and post that commit, or restore the file"
+            )
+
+    # job_deliver
+
+    def deliver(self, job_id, directory):
+        job = self.store.load_job(str(job_id))
+        if job["payment"] is not None:
+            raise LightjobError(f"job {job['id']} is paid and closed; post a new job for more work")
+        source = Path(_text(directory, "dir")).resolve()
+        if not source.is_dir():
+            raise LightjobError(f"dir {source} is not a directory; give the delivery directory")
+        if not sorted((source / "patches").glob("*.patch")):
+            raise LightjobError(f"{source} has no patches/*.patch; write them with git format-patch <base>..HEAD")
+        if not (source / "notes.md").is_file():
+            raise LightjobError(f"{source} has no notes.md; add one with what was built and any deviations")
+
+        n = len(job["deliveries"]) + 1
+        target = self.store.job_dir(job["id"]) / "deliveries" / str(n)
+        if target.exists():
+            raise LightjobError(f"{target} exists but job.json does not record it; move it away, then deliver")
+        files = target / "files"
+        shutil.copytree(source, files)
+        tar_path = target / "delivery.tar"
+        with tarfile.open(tar_path, "w") as tar:
+            for path in sorted(p for p in files.rglob("*") if p.is_file()):
+                tar.add(path, arcname=path.relative_to(files).as_posix(), recursive=False)
+        digest = sha256_file(tar_path)
+        write_atomic(target / "delivery.sha256", f"{digest}  delivery.tar\n".encode("utf-8"))
+        delivery = {"n": n, "sha256": digest, "tar": str(tar_path), "files": str(files),
+                    "source": str(source), "delivered": now()}
+        job["deliveries"].append(delivery)
+        self.store.save_job(job)
+        return {"job": job["id"], "delivery": delivery}
+
+    # job_judge
+
+    def judge(self, job_id):
+        job = self.store.load_job(str(job_id))
+        delivery = self._latest_delivery(job)
+        n = delivery["n"]
+        report_path = self.store.report_path(job["id"], n)
+        if report_path.exists():
+            raise LightjobError(
+                f"delivery {n} of job {job['id']} is already judged ({report_path}); "
+                "a new round needs a new delivery"
+            )
+        spec = job["spec"]
+        current = sha256_file(spec["path"]) if Path(spec["path"]).is_file() else "missing"
+        if current != spec["sha256"]:
+            raise LightjobError(
+                f"spec sha256 mismatch: {spec['path']} is now {current}, the job was posted with "
+                f"{spec['sha256']}; restore the spec or post a new job"
+            )
+        self._spec_matches_commit(job["repo"], job["commit"], spec["rel"])
+        committed = self._committed_spec(job["repo"], job["commit"], spec["rel"])
+        if sha256_bytes(committed) != spec["commit_sha256"]:
+            raise LightjobError(
+                f"spec sha256 mismatch: {spec['rel']} at {job['commit']} is now {sha256_bytes(committed)}, "
+                f"the job was posted with {spec['commit_sha256']}"
+            )
+        tar_sha = sha256_file(delivery["tar"])
+        if tar_sha != delivery["sha256"]:
+            raise LightjobError(
+                f"delivery {n} was altered: its tar hashes to {tar_sha}, recorded {delivery['sha256']}; "
+                "deliver a new round instead"
+            )
+        job_dir = self.store.job_dir(job["id"])
+        result = judge.judge_delivery(job, delivery, committed.decode("utf-8", errors="replace"),
+                                      job_dir / "work", job_dir / "logs" / str(n))
+        report = {
+            "job": job["id"],
+            "delivery": n,
+            "delivery_sha256": delivery["sha256"],
+            "spec_sha256": spec["sha256"],
+            "commit": job["commit"],
+            "judged": now(),
+            "passed": all(c["passed"] for c in result["checks"].values()),
+            **result,
+        }
+        write_json(report_path, report)
+        report["path"] = str(report_path)
+        return report
+
+    # job_verdict
+
+    def verdict(self, job_id, passed, reason, answers):
+        job = self.store.load_job(str(job_id))
+        delivery = self._latest_delivery(job)
+        n = delivery["n"]
+        if not isinstance(passed, bool):
+            raise LightjobError("pass must be true or false")
+        if any(v["delivery"] == n for v in job["verdicts"]):
+            raise LightjobError(f"delivery {n} of job {job['id']} already has a verdict; a new round needs a new delivery")
+        reason = reason.strip() if isinstance(reason, str) else ""
+        answers = self._check_answers(answers)
+        report_path = self.store.report_path(job["id"], n)
+        report = read_json(report_path) if report_path.is_file() else None
+        if report is not None:
+            ids = {item["id"] for item in report["open_items"]}
+            unknown = sorted(set(answers) - ids)
+            if unknown:
+                raise LightjobError(f"answers name ids not in the report of delivery {n}: {', '.join(unknown)}")
+
+        if passed:
+            if report is None or report["delivery_sha256"] != delivery["sha256"]:
+                raise LightjobError(f"no judge report for delivery {n}; call job_judge first")
+            failed = [name for name in ("apply", "scope", "gate") if not report["checks"][name]["passed"]]
+            if failed:
+                raise LightjobError(f"a pass is refused: the {', '.join(failed)} check(s) failed; record a fail instead")
+            missing = [item["id"] for item in report["open_items"] if item["id"] not in answers]
+            if missing:
+                raise LightjobError(f"a pass is refused: open items without an answer: {', '.join(missing)}")
+            rejected = [i for i, a in answers.items() if not a["accept"]]
+            if rejected:
+                raise LightjobError(f"a pass is refused: open items not accepted: {', '.join(sorted(rejected))}")
+        elif not reason:
+            raise LightjobError("a fail needs a non-empty reason, which the worker sees in job_status")
+
+        record = {
+            "delivery": n,
+            "delivery_sha256": delivery["sha256"],
+            "pass": passed,
+            "reason": reason,
+            "answers": [{"id": i, **a} for i, a in answers.items()],
+            "decided": now(),
+        }
+        job["verdicts"].append(record)
+        self.store.save_job(job)
+        return {"job": job["id"], "verdict": record}
+
+    @staticmethod
+    def _check_answers(answers):
+        if answers is None:
+            return {}
+        if not isinstance(answers, list):
+            raise LightjobError("answers must be a list of {id, accept, why} objects")
+        checked = {}
+        for answer in answers:
+            if not isinstance(answer, dict) or not isinstance(answer.get("id"), str):
+                raise LightjobError("each answer must be an object with a string id, accept and why")
+            if answer["id"] in checked:
+                raise LightjobError(f"open item {answer['id']} is answered twice")
+            if not isinstance(answer.get("accept"), bool):
+                raise LightjobError(f"answer {answer['id']}: accept must be true or false")
+            why = answer.get("why")
+            if not isinstance(why, str) or not why.strip():
+                raise LightjobError(f"answer {answer['id']}: why must be a non-empty string")
+            checked[answer["id"]] = {"accept": answer["accept"], "why": why.strip()}
+        return checked
+
+    # job_pay
+
+    def pay(self, job_id):
+        job = self.store.load_job(str(job_id))
+        if job["payment"] is not None:
+            raise LightjobError(f"job {job['id']} is already paid: {job['payment']}")
+        delivery = self._latest_delivery(job)
+        passing = [v for v in job["verdicts"] if v["delivery"] == delivery["n"]
+                   and v["delivery_sha256"] == delivery["sha256"] and v["pass"]]
+        if not passing:
+            raise LightjobError(
+                f"job {job['id']} has no passing verdict for its latest delivery {delivery['n']} "
+                f"({delivery['sha256']}); judge it and record a pass first"
+            )
+        payment = {"job": job["id"], "title": job["title"], "amount": job["bounty"],
+                   "delivery": delivery["n"], "delivery_sha256": delivery["sha256"], "paid": now()}
+        ledger = self.store.load_ledger()
+        ledger["payments"].append(payment)
+        self.store.save_ledger(ledger)
+        job["payment"] = payment
+        self.store.save_job(job)
+        return payment
+
+    # job_status
+
+    def status(self, job_id=None):
+        if job_id is None:
+            return {"jobs": [self.summary(self.store.load_job(i)) for i in self.store.job_ids()]}
+        job = self.store.load_job(str(job_id))
+        reports = []
+        for delivery in job["deliveries"]:
+            path = self.store.report_path(job["id"], delivery["n"])
+            if path.is_file():
+                reports.append(read_json(path))
+        fails = [v for v in job["verdicts"] if not v["pass"]]
+        return {**self.summary(job), "job": job, "reports": reports,
+                "last_fail_reason": fails[-1]["reason"] if fails else None}
+
+    def summary(self, job):
+        return {"id": job["id"], "title": job["title"], "state": self.state(job),
+                "rounds": len(job["deliveries"]), "bounty": job["bounty"]}
+
+    def state(self, job):
+        if job["payment"] is not None:
+            return "paid"
+        if not job["deliveries"]:
+            return "open"
+        n = job["deliveries"][-1]["n"]
+        for verdict in job["verdicts"]:
+            if verdict["delivery"] == n:
+                return "passed" if verdict["pass"] else "failed"
+        if self.store.report_path(job["id"], n).is_file():
+            return "judged"
+        return "delivered"
+
+    @staticmethod
+    def _latest_delivery(job):
+        if not job["deliveries"]:
+            raise LightjobError(f"job {job['id']} has no delivery yet; a worker delivers with job_deliver")
+        return job["deliveries"][-1]

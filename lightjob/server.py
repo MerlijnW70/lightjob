@@ -1,0 +1,193 @@
+"""A stdio MCP server: newline-delimited JSON-RPC 2.0 on stdin and stdout."""
+
+import argparse
+import json
+import sys
+import traceback
+
+from . import __version__
+from .jobs import Lightjob
+from .store import LightjobError
+
+PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+
+JOB = {"type": "string", "description": "Job id, as job_post returned it."}
+
+TOOLS = [
+    {
+        "name": "job_post",
+        "description": "Post a job: pin a spec file inside a git repository at a commit, with a bounty.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec": {"type": "string", "description": "Spec markdown file, absolute or relative to repo."},
+                "repo": {"type": "string", "description": "Path of the git working tree."},
+                "commit": {"type": "string", "description": "Commit sha or ref to pin."},
+                "bounty": {"type": "number", "description": "Amount paid in the ledger on a pass."},
+                "title": {"type": "string", "description": "Short title of the job."},
+            },
+            "required": ["spec", "repo", "commit", "bounty", "title"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "job_deliver",
+        "description": "Deliver a round: a directory with patches/ (git format-patch output), notes.md and logs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job": JOB, "dir": {"type": "string", "description": "The delivery directory."}},
+            "required": ["job", "dir"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "job_judge",
+        "description": "Judge the latest delivery: apply, scope, gate, shortcut scan and deviations.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job": JOB},
+            "required": ["job"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "job_verdict",
+        "description": "Record a pass or fail for the latest delivery, answering every open item.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job": JOB,
+                "pass": {"type": "boolean"},
+                "reason": {"type": "string", "description": "Required for a fail; shown to the worker."},
+                "answers": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "accept": {"type": "boolean"},
+                            "why": {"type": "string"},
+                        },
+                        "required": ["id", "accept", "why"],
+                    },
+                },
+            },
+            "required": ["job", "pass"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "job_pay",
+        "description": "Write a payment to the ledger for a job whose latest delivery passed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job": JOB},
+            "required": ["job"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "job_status",
+        "description": "Without job: all jobs with state, rounds and bounty. With job: its full history.",
+        "inputSchema": {"type": "object", "properties": {"job": JOB}, "additionalProperties": False},
+    },
+]
+
+TOOL_NAMES = {tool["name"]: tool for tool in TOOLS}
+
+
+def call_tool(app, name, args):
+    if name == "job_post":
+        return app.post(args.get("spec"), args.get("repo"), args.get("commit"), args.get("bounty"), args.get("title"))
+    if name == "job_deliver":
+        return app.deliver(args.get("job"), args.get("dir"))
+    if name == "job_judge":
+        return app.judge(args.get("job"))
+    if name == "job_verdict":
+        return app.verdict(args.get("job"), args.get("pass"), args.get("reason"), args.get("answers"))
+    if name == "job_pay":
+        return app.pay(args.get("job"))
+    return app.status(args.get("job"))
+
+
+def tool_result(app, params):
+    name = params.get("name")
+    args = params.get("arguments") or {}
+    if name not in TOOL_NAMES:
+        return error_content(f"unknown tool {name!r}; tools/list gives the six job_ tools")
+    if not isinstance(args, dict):
+        return error_content("arguments must be an object")
+    allowed = set(TOOL_NAMES[name]["inputSchema"]["properties"])
+    extra = sorted(set(args) - allowed)
+    if extra:
+        return error_content(f"{name} takes no argument {', '.join(extra)}; it takes {', '.join(sorted(allowed))}")
+    missing = [k for k in TOOL_NAMES[name]["inputSchema"].get("required", []) if k not in args]
+    if missing:
+        return error_content(f"{name} needs the argument(s) {', '.join(missing)}")
+    if "job" in args and isinstance(args["job"], int) and not isinstance(args["job"], bool):
+        args = {**args, "job": str(args["job"])}
+    try:
+        value = call_tool(app, name, args)
+    except LightjobError as exc:
+        return error_content(str(exc))
+    return {"content": [{"type": "text", "text": json.dumps(value, indent=2)}], "isError": False}
+
+
+def error_content(message):
+    return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
+def handle(app, message):
+    """Return the response to one JSON-RPC message, or None for a notification."""
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or "method" not in message:
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
+    if "id" not in message:
+        return None
+    method = message["method"]
+    params = message.get("params") or {}
+    if method == "initialize":
+        asked = params.get("protocolVersion")
+        result = {
+            "protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "lightjob", "version": __version__},
+        }
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": TOOLS}
+    elif method == "tools/call":
+        try:
+            result = tool_result(app, params)
+        except Exception:
+            result = error_content("internal error in lightjob:\n" + traceback.format_exc())
+    else:
+        return {"jsonrpc": "2.0", "id": message["id"],
+                "error": {"code": -32601, "message": f"method {method!r} not found"}}
+    return {"jsonrpc": "2.0", "id": message["id"], "result": result}
+
+
+def serve(app, stdin, stdout):
+    for raw in stdin:
+        if not raw.strip():
+            continue
+        try:
+            message = json.loads(raw)
+        except ValueError:
+            response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+        else:
+            response = handle(app, message)
+        if response is not None:
+            stdout.write((json.dumps(response) + "\n").encode("utf-8"))
+            stdout.flush()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="lightjob", description="A minimal MCP server for small build jobs.")
+    parser.add_argument("--dir", default=".lightjob", help="state directory (default ./.lightjob)")
+    args = parser.parse_args(argv)
+    serve(Lightjob(args.dir), sys.stdin.buffer, sys.stdout.buffer)
+
+
+if __name__ == "__main__":
+    main()
