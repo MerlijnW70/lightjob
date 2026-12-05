@@ -158,13 +158,12 @@ CACHE_LOCK = threading.Lock()
 
 def cached(key, build):
     with CACHE_LOCK:
-        if key not in CACHE_LOCKS:
-            CACHE_LOCKS[key] = (threading.Lock(), Path(CACHE_ROOT.name) / str(len(CACHE_LOCKS)))
-        lock, folder = CACHE_LOCKS[key]
+        lock = CACHE_LOCKS.setdefault(key, threading.Lock())
     with lock:
         if key not in CACHE:
-            CACHE[key] = build(folder)
-        return folder, CACHE[key]
+            folder = Path(tempfile.mkdtemp(dir=CACHE_ROOT.name))
+            CACHE[key] = folder, build(folder)
+        return CACHE[key]
 
 
 def build_template(folder, spec, extra):
