@@ -403,26 +403,26 @@ class CoverageOverBudgetTests(MutantJobCase):
 
 class MutantsOverBudgetTests(MutantJobCase):
     start_first = True
-    gate_lines = ["warm: true", "mutants: 10", "mutants-budget: 16", UNITTEST_GATE]
+    gate_lines = ["warm: true", "mutants: 10", "mutants-budget: 2", UNITTEST_GATE]
 
     def test_finished_verdicts_count_and_the_rest_are_not_run(self):
-        report = self.judged({"src/app.py": slow_app(10), "tests/test_app.py": SLOW_TESTS})
+        report = self.judged({"src/app.py": slow_app(1), "tests/test_app.py": SLOW_TESTS})
         check = report["checks"]["mutants"]
         verdicts = [(m["line"], m["operator"], m["verdict"], m.get("reason")) for m in check["mutants"]]
         self.assertEqual(verdicts, [
             (1, "delete statement", "killed", "failed"),
             (5, "42 -> 43", "killed", "failed"),
             (5, "return -> return None", "killed", "failed"),
-            (9, "10 -> 11", "not_run", "budget"),
+            (9, "1 -> 2", "not_run", "budget"),
             (9, "delete statement", "survived", None),
             (10, "7 -> 8", "not_run", "budget"),
             (10, "return -> return None", "not_run", "budget"),
             (10, "delete statement", "not_run", "budget"),
         ])
         self.assertEqual({k: check[k] for k in ("made", "killed", "survived", "uncovered", "not_run", "budget")},
-                         {"made": 8, "killed": 3, "survived": 1, "uncovered": 0, "not_run": 4, "budget": 16})
-        self.assertGreaterEqual(check["seconds"], 15)
-        self.assertLess(check["seconds"], 21)
+                         {"made": 8, "killed": 3, "survived": 1, "uncovered": 0, "not_run": 4, "budget": 2})
+        self.assertGreaterEqual(check["seconds"], 1.9)
+        self.assertLess(check["seconds"], 4)
         items = [(i["kind"], i["line"], i["verdict"]) for i in report["open_items"]]
         self.assertEqual(items, [("mutant", 9, "survived")])
         cache = json.loads((self.base / "state" / "jobs" / self.job / "mutants.json").read_text(encoding="utf-8"))

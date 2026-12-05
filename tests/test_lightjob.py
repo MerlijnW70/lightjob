@@ -20,7 +20,7 @@ from lightjob.store import LightjobError
 
 SUITES = []
 LOCK = threading.Lock()
-SLOTS = threading.BoundedSemaphore(4)
+SLOTS = threading.BoundedSemaphore(16)
 
 
 class Recorder(unittest.TestResult):

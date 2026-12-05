@@ -130,6 +130,8 @@ class FailedGateTests(JobCase):
 
 
 class SizeTests(unittest.TestCase):
+    start_first = True
+
     def test_answers_on_the_compact_spec_are_at_most_half(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             base = Path(tmp)
