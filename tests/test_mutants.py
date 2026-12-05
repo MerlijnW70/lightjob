@@ -431,7 +431,7 @@ class CoverageOverBudgetTests(MutantJobCase):
 
 
 MUTANT_RUN_SLOW_APP = "\n".join(["import sys", "import time", "", "", "def answer():", "    return 42", "", "",
-                                  "def slow():", "    time.sleep(4 if sys.dont_write_bytecode else 0)",
+                                  "def slow():", "    time.sleep(4 if 'mutharness.py' in ' '.join(sys.argv) else 0)",
                                   "    return 7", ""])
 
 
