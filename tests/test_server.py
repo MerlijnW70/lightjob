@@ -1,5 +1,6 @@
 import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +8,8 @@ from pathlib import Path
 from lightjob.jobs import Lightjob
 from lightjob.server import brief_answer, compact, dumps, judge_answer, serve, tool_result
 from lightjob.store import read_json
-from test_lightjob import ROOT, JobCase, git
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_lightjob import ROOT, JobCase, git, load_tests
 
 LONG = "# " + "x" * 150
 NOTES = "# Notes\n\nBuilt answer().\n\n## Deviations\n\nR1: returns 42 a little early.\n"
@@ -137,6 +139,7 @@ class SizeTests(unittest.TestCase):
             worker = base / "worker"
             git(["clone", "--quiet", "--no-checkout", str(ROOT), str(worker)], base)
             git(["checkout", "--quiet", commit], worker)
+            git(["rm", "--quiet", *sorted(p.name for p in (worker / "tests").glob("test_*.py"))], worker / "tests")
             (worker / "tests" / "test_probe.py").write_text(
                 "import unittest\n\n\nclass ProbeTests(unittest.TestCase):\n    def test_probe(self):\n"
                 "        self.assertTrue(True)\n", encoding="utf-8")

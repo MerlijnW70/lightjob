@@ -1,4 +1,5 @@
 import json
+import sys
 import tempfile
 from pathlib import Path
 
@@ -6,7 +7,8 @@ from lightjob.context import context_items
 from lightjob.jobs import FINAL_MESSAGE
 from lightjob.server import brief_answer, tool_result
 from lightjob.store import LightjobError
-from test_lightjob import FENCE, GATE_ANSWER, JobCase, git, make_spec
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_lightjob import FENCE, GATE_ANSWER, JobCase, git, load_tests, make_spec
 
 PYTHON_LINES = [
     "import os",
@@ -88,15 +90,12 @@ def context_spec(refs):
 
 
 class ContextCase(JobCase):
+    extra_files = (("src/ctx.py", "\n".join(PYTHON_LINES) + "\n"), ("src/lib.rs", "\n".join(RUST_LINES) + "\n"),
+                   ("big.txt", BIG + "\n"), ("exact.txt", EXACT + "\n"))
+
     def setUp(self):
         super().setUp()
-        (self.repo / "src" / "ctx.py").write_text("\n".join(PYTHON_LINES) + "\n", encoding="utf-8")
-        (self.repo / "src" / "lib.rs").write_text("\n".join(RUST_LINES) + "\n", encoding="utf-8")
-        (self.repo / "big.txt").write_text(BIG + "\n", encoding="utf-8")
-        (self.repo / "exact.txt").write_text(EXACT + "\n", encoding="utf-8")
-        git(["add", "-A"], self.repo)
-        git(["commit", "--quiet", "-m", "context files"], self.repo)
-        self.ctx_commit = git(["rev-parse", "HEAD"], self.repo)
+        self.ctx_commit = self.head
 
     def items(self, refs):
         return context_items(str(self.repo), self.ctx_commit, refs)

@@ -2,10 +2,12 @@ import ast
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import tokenize
 import unittest
@@ -15,6 +17,96 @@ from lightjob.jobs import Lightjob
 from lightjob.judge import (block_comment_after, check_brief, comment_hits, deviation_lines, deviation_refs, glob_regex, outside_scope,
                             parse_brief, parse_env, parse_examples, parse_spec, shortcut_hits)
 from lightjob.store import LightjobError
+
+SUITES = []
+LOCK = threading.Lock()
+SLOTS = threading.BoundedSemaphore(4)
+
+
+class Recorder(unittest.TestResult):
+    def __init__(self):
+        super().__init__()
+        self.events = []
+
+    def addSuccess(self, test):
+        self.events.append(("addSuccess", test))
+
+    def addError(self, test, err):
+        self.events.append(("addError", test, err))
+
+    def addFailure(self, test, err):
+        self.events.append(("addFailure", test, err))
+
+    def addSkip(self, test, reason):
+        self.events.append(("addSkip", test, reason))
+
+    def addExpectedFailure(self, test, err):
+        self.events.append(("addExpectedFailure", test, err))
+
+    def addUnexpectedSuccess(self, test):
+        self.events.append(("addUnexpectedSuccess", test))
+
+    def addSubTest(self, test, subtest, err):
+        self.events.append(("addSubTest", test, subtest, err))
+
+
+class Run:
+    def __init__(self, test):
+        self.test = test
+        self.recorder = Recorder()
+        self.thread = threading.Thread(target=self.work, daemon=True)
+
+    def work(self):
+        if getattr(self.test, "start_first", False):
+            unittest.TestSuite([self.test]).run(self.recorder)
+            return
+        with SLOTS:
+            unittest.TestSuite([self.test]).run(self.recorder)
+
+    def replay(self, result):
+        self.thread.join()
+        result.startTest(self.test)
+        for name, *args in self.recorder.events:
+            getattr(result, name)(*args)
+        result.stopTest(self.test)
+
+
+def tests_of(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from tests_of(test)
+        else:
+            yield test
+
+
+class ParallelSuite(unittest.TestSuite):
+    def __init__(self, tests):
+        super().__init__()
+        self.runs = [Run(test) for test in tests]
+
+    def countTestCases(self):
+        return len(self.runs)
+
+    def start(self):
+        for run in self.runs:
+            if run.thread.ident is None:
+                run.thread.start()
+
+    def run(self, result, debug=False):
+        with LOCK:
+            for suite in SUITES:
+                suite.start()
+        for run in self.runs:
+            run.replay(result)
+        return result
+
+
+def load_tests(loader, tests, pattern):
+    suite = ParallelSuite(list(tests_of(tests)))
+    with LOCK:
+        SUITES.append(suite)
+    return suite
+
 
 ROOT = Path(__file__).resolve().parents[1]
 GIT_ENV = {
@@ -61,25 +153,88 @@ def git(args, cwd):
     return proc.stdout.strip()
 
 
+CACHE_ROOT = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+CACHE = {}
+CACHE_LOCKS = {}
+CACHE_LOCK = threading.Lock()
+
+
+def cached(key, build):
+    with CACHE_LOCK:
+        if key not in CACHE_LOCKS:
+            CACHE_LOCKS[key] = (threading.Lock(), Path(CACHE_ROOT.name) / str(len(CACHE_LOCKS)))
+        lock, folder = CACHE_LOCKS[key]
+    with lock:
+        if key not in CACHE:
+            CACHE[key] = build(folder)
+        return folder, CACHE[key]
+
+
+def build_template(folder, spec, extra):
+    repo = folder / "origin"
+    repo.mkdir(parents=True)
+    git(["init", "--quiet"], repo)
+    (repo / "docs").mkdir()
+    (repo / "docs" / "spec.md").write_text(spec, encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("def answer():\n    return 0\n", encoding="utf-8")
+    (repo / "README.md").write_text("origin\n", encoding="utf-8")
+    git(["add", "-A"], repo)
+    git(["commit", "--quiet", "-m", "base"], repo)
+    commit = git(["rev-parse", "HEAD"], repo)
+    job = Lightjob(folder / "state").post("docs/spec.md", str(repo), commit, 10, "answer")["id"]
+    if extra:
+        for name, text in extra:
+            (repo / name).write_text(text, encoding="utf-8")
+        git(["add", "-A"], repo)
+        git(["commit", "--quiet", "-m", "context files"], repo)
+    return commit, git(["rev-parse", "HEAD"], repo), job
+
+
+def head_of(repo):
+    head = (repo / ".git" / "HEAD").read_text(encoding="utf-8").strip()
+    return (repo / ".git" / head[5:]).read_text(encoding="utf-8").strip() if head.startswith("ref: ") else head
+
+
+def build_delivery(folder, repo, commit, files, notes, extra_commit):
+    worker = folder / "worker"
+    git(["clone", "--quiet", str(repo), str(worker)], folder.parent)
+    for name, text in files:
+        path = worker / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    git(["add", "-A"], worker)
+    git(["commit", "--quiet", "-m", "round"], worker)
+    base = commit
+    if extra_commit:
+        base = git(["rev-parse", "HEAD"], worker)
+        for name, text in extra_commit:
+            (worker / name).write_text(text, encoding="utf-8")
+        git(["commit", "--quiet", "-am", "on top"], worker)
+    out = folder / "delivery"
+    git(["format-patch", "--quiet", f"{base}..HEAD", "-o", str(out / "patches")], worker)
+    (out / "notes.md").write_text(notes, encoding="utf-8")
+    (out / "gate.log").write_text("worker log\n", encoding="utf-8")
+    return str(out)
+
+
 class JobCase(unittest.TestCase):
     gate_lines = [GATE_ANSWER]
+    extra_files = ()
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.base = Path(self.tmp.name)
         self.repo = self.base / "origin"
-        self.repo.mkdir()
-        git(["init", "--quiet"], self.repo)
-        (self.repo / "docs").mkdir()
-        (self.repo / "docs" / "spec.md").write_text(self.spec_text(), encoding="utf-8")
-        (self.repo / "src").mkdir()
-        (self.repo / "src" / "app.py").write_text("def answer():\n    return 0\n", encoding="utf-8")
-        (self.repo / "README.md").write_text("origin\n", encoding="utf-8")
-        git(["add", "-A"], self.repo)
-        git(["commit", "--quiet", "-m", "base"], self.repo)
-        self.commit = git(["rev-parse", "HEAD"], self.repo)
+        spec = self.spec_text()
+        folder, (self.commit, self.head, self.job) = cached(
+            ("template", spec, self.extra_files), lambda path: build_template(path, spec, self.extra_files))
+        shutil.copytree(folder / "origin", self.repo)
         self.app = Lightjob(self.base / "state")
-        self.job = self.app.post("docs/spec.md", str(self.repo), self.commit, 10, "answer")["id"]
+        job = Lightjob(folder / "state").store.load_job(self.job)
+        repo = self.repo.resolve()
+        self.app.store.save_job({**job, "repo": str(repo),
+                                 "spec": {**job["spec"], "path": str(repo / job["spec"]["rel"])}})
         self.rounds = 0
 
     def tearDown(self):
@@ -90,25 +245,9 @@ class JobCase(unittest.TestCase):
 
     def delivery(self, files, notes="# Notes\n\nBuilt answer().\n", extra_commit=None):
         self.rounds += 1
-        worker = self.base / f"worker{self.rounds}"
-        git(["clone", "--quiet", str(self.repo), str(worker)], self.base)
-        for name, text in files.items():
-            path = worker / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-        git(["add", "-A"], worker)
-        git(["commit", "--quiet", "-m", f"round {self.rounds}"], worker)
-        base = self.commit
-        if extra_commit:
-            base = git(["rev-parse", "HEAD"], worker)
-            for name, text in extra_commit.items():
-                (worker / name).write_text(text, encoding="utf-8")
-            git(["commit", "--quiet", "-am", "on top"], worker)
-        out = self.base / f"delivery{self.rounds}"
-        git(["format-patch", "--quiet", f"{base}..HEAD", "-o", str(out / "patches")], worker)
-        (out / "notes.md").write_text(notes, encoding="utf-8")
-        (out / "gate.log").write_text("worker log\n", encoding="utf-8")
-        return str(out)
+        key = ("delivery", head_of(self.repo), self.commit, tuple(files.items()), notes,
+               tuple((extra_commit or {}).items()))
+        return cached(key, lambda folder: build_delivery(folder, self.repo, self.commit, key[3], notes, key[5]))[1]
 
     def good_files(self):
         return {"src/app.py": "def answer():\n    return 42\n"}
@@ -251,6 +390,7 @@ class LoopTests(JobCase):
 
 
 class TimeoutTests(JobCase):
+    start_first = True
     gate_lines = ["timeout: 3", "python -c \"import time; time.sleep(60)\""]
 
     def test_gate_command_is_killed_at_the_time_limit(self):

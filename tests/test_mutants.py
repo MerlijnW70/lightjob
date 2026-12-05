@@ -9,7 +9,8 @@ from pathlib import Path
 from lightjob import mutants
 from lightjob.judge import parse_spec
 from lightjob.store import LightjobError
-from test_lightjob import FENCE, JobCase
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_lightjob import FENCE, JobCase, load_tests
 
 UNITTEST_GATE = "python -m unittest discover -s tests"
 
@@ -319,7 +320,7 @@ class NoMutantsLineTests(MutantJobCase):
 
 
 class MutantsOffTests(MutantJobCase):
-    gate_lines = ["warm: true", "mutants: off", UNITTEST_GATE]
+    gate_lines = ["warm: true", "mutants: off", "python -c \"pass\""]
 
     def test_off_gives_no_mutants_check(self):
         self.assertEqual(self.app.brief(self.job)["gate"]["mutants"], "off")
@@ -380,6 +381,7 @@ class BudgetUnitTests(unittest.TestCase):
 
 
 class CoverageOverBudgetTests(MutantJobCase):
+    start_first = True
     gate_lines = ["warm: true", "mutants: 10", "mutants-budget: 1", UNITTEST_GATE]
 
     def test_coverage_past_the_budget_makes_every_mutant_not_run(self):
@@ -400,6 +402,7 @@ class CoverageOverBudgetTests(MutantJobCase):
 
 
 class MutantsOverBudgetTests(MutantJobCase):
+    start_first = True
     gate_lines = ["warm: true", "mutants: 10", "mutants-budget: 16", UNITTEST_GATE]
 
     def test_finished_verdicts_count_and_the_rest_are_not_run(self):
