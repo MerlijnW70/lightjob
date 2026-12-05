@@ -1011,6 +1011,8 @@ class UnitTests(unittest.TestCase):
                          ["- first, indented", "- second - its detail"])
         self.assertEqual(deviation_lines("## Deviations\n- None.\n## Deviations\n  - R2: own item\n"),
                          ["- R2: own item"])
+        self.assertEqual(deviation_lines("## Deviations\n- R1: one\n## Deviations\n  - R2: two\n"),
+                         ["- R1: one", "- R2: two"])
 
     def test_deviation_lines_stop_at_next_heading(self):
         self.assertEqual(deviation_lines("## Deviations\nA\n\n## Next\nB\n"), ["A"])

@@ -439,7 +439,6 @@ NO_DEVIATION = ("none", "nodeviations")
 
 def deviation_lines(notes):
     lines = []
-    indents = []
     inside = False
     for line in notes.replace("\r\n", "\n").split("\n"):
         heading = re.match(r"\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$", line)
