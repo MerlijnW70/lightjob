@@ -81,11 +81,8 @@ def tests_of(suite):
 
 class ParallelSuite(unittest.TestSuite):
     def __init__(self, tests):
-        super().__init__()
+        super().__init__(tests)
         self.runs = [Run(test) for test in tests]
-
-    def countTestCases(self):
-        return len(self.runs)
 
     def start(self):
         for run in self.runs:
