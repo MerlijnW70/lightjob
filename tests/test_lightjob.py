@@ -624,6 +624,9 @@ class UnitTests(unittest.TestCase):
         self.assertFalse(glob_regex("README.md").match("docs/README.md"))
         self.assertFalse(glob_regex("src/*.py").match("src/a/b.py"))
         self.assertTrue(glob_regex("**/*.py").match("a.py"))
+        self.assertTrue(glob_regex("**/*.py").match("a/b.py"))
+        self.assertTrue(glob_regex("a**b").match("axyzb"))
+        self.assertFalse(glob_regex("a**b").match("axyzc"))
         self.assertEqual(outside_scope(["src/a", "x/b"], ["src/**"]), ["x/b"])
 
     def test_skip_wording_counts_only_near_test_code(self):

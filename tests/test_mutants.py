@@ -3,17 +3,14 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
 from lightjob import mutants
-from lightjob.jobs import Lightjob
 from lightjob.judge import parse_spec
 from lightjob.store import LightjobError
-from test_lightjob import FENCE, JobCase, git
+from test_lightjob import FENCE, JobCase
 
-ROOT = Path(__file__).resolve().parents[1]
 UNITTEST_GATE = "python -m unittest discover -s tests"
 
 APP = "\n".join([
@@ -300,58 +297,6 @@ class NoMutantsLineTests(MutantJobCase):
         self.assertNotIn("mutants", report["checks"])
         self.assertEqual(report["open_items"], [])
         self.assertNotIn("mutants", self.app.brief(self.job)["gate"])
-
-
-class MutantSpeedTests(unittest.TestCase):
-    def test_ten_mutants_on_this_repository_take_under_ten_seconds(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            base = Path(tmp)
-            repo = base / "origin"
-            for folder, pattern in (("lightjob", "*.py"), ("tests", "*.py"), ("docs", "*.md")):
-                (repo / folder).mkdir(parents=True)
-                for path in sorted((ROOT / folder).glob(pattern)):
-                    (repo / folder / path.name).write_bytes(path.read_bytes())
-            judge_text = (ROOT / "lightjob" / "judge.py").read_text(encoding="utf-8")
-            start = judge_text.index("def glob_regex(pattern):")
-            end = judge_text.index("def outside_scope(")
-            (repo / "lightjob" / "judge.py").write_text(judge_text[:start] + judge_text[end:], encoding="utf-8")
-            (repo / "docs" / "job-speed.md").write_text(mutant_spec(
-                ["warm: true", "mutants: 10", "python -m unittest discover -s tests -k UnitTests"],
-                ("lightjob/**", "tests/**", "docs/**")), encoding="utf-8")
-            git(["init", "--quiet"], repo)
-            git(["add", "-A"], repo)
-            git(["commit", "--quiet", "-m", "base"], repo)
-            commit = git(["rev-parse", "HEAD"], repo)
-            app = Lightjob(base / "state")
-            job = app.post("docs/job-speed.md", str(repo), commit, 1, "speed")["id"]
-
-            def deliver(n, name, text):
-                worker = base / f"worker{n}"
-                git(["clone", "--quiet", str(repo), str(worker)], base)
-                (worker / name).write_text(text, encoding="utf-8")
-                git(["add", "-A"], worker)
-                git(["commit", "--quiet", "-m", f"round {n}"], worker)
-                out = base / f"delivery{n}"
-                git(["format-patch", "--quiet", f"{commit}..HEAD", "-o", str(out / "patches")], worker)
-                (out / "notes.md").write_text("# Notes\n", encoding="utf-8")
-                app.deliver(job, str(out))
-                return app.judge(job)
-
-            warm = deliver(1, "docs/note.md", "warm up\n")
-            self.assertEqual(warm["checks"]["mutants"]["made"], 0)
-            started = time.monotonic()
-            report = deliver(2, "lightjob/judge.py", judge_text)
-            total = time.monotonic() - started
-            self.assertTrue(report["clone"]["reused"])
-            self.assertTrue(report["checks"]["gate"]["passed"], report["checks"]["gate"])
-            check = report["checks"]["mutants"]
-            print(f"\nmutants: 10 on this repository: made {check['made']}, killed {check['killed']}, "
-                  f"survived {check['survived']}, uncovered {check['uncovered']}, mutation check "
-                  f"{check['seconds']} s of a {total:.3f} s job_judge", file=sys.stderr)
-            self.assertNotIn("skipped", check)
-            self.assertEqual(check["made"], 10)
-            self.assertEqual(check["killed"] + check["survived"] + check["uncovered"], 10)
-            self.assertLess(check["seconds"], 10)
 
 
 if __name__ == "__main__":

@@ -174,17 +174,52 @@ class MutantFinder(importlib.abc.MetaPathFinder):
         return spec
 
 
+class WatchedResult(unittest.TestResult):
+    def __init__(self, limits, out):
+        super().__init__()
+        self.failfast = True
+        self.buffer = True
+        self.limits = limits
+        self.out = out
+        self.current = None
+        self.started = 0.0
+        self.lock = threading.Lock()
+
+    def startTest(self, test):
+        with self.lock:
+            self.current = test.id()
+            self.started = time.perf_counter()
+        super().startTest(test)
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        with self.lock:
+            self.current = None
+
+    def watch(self):
+        while True:
+            time.sleep(0.05)
+            with self.lock:
+                current = self.current
+                over = current is not None and time.perf_counter() - self.started > self.limits.get(current, 1e9)
+            if over:
+                with open(self.out, "w", encoding="utf-8") as handle:
+                    json.dump({"ran": self.testsRun, "failures": [], "missing": [], "killed": True,
+                               "timeout": current}, handle)
+                os._exit(3)
+
+
 def run(request):
     with open(request["source"], "r", encoding="utf-8", newline="") as handle:
         source = handle.read()
     sys.meta_path.insert(0, MutantFinder(request["target"], source))
     every = list(flatten(collect(request["argv"])))
     wanted = set(request["tests"])
-    tests = [test for test in every if test.id() in wanted]
-    missing = sorted(wanted - {test.id() for test in tests})
-    result = unittest.TestResult()
-    result.failfast = True
-    result.buffer = True
+    by_id = {test.id(): test for test in every}
+    tests = [by_id[test_id] for test_id in request["tests"] if test_id in by_id]
+    missing = sorted(wanted - set(by_id))
+    result = WatchedResult(request.get("limits", {}), request["out"])
+    threading.Thread(target=result.watch, daemon=True).start()
     if not load_failed(every) and not missing:
         unittest.TestSuite(tests).run(result)
     failures = [test.id() for test, _ in result.failures + result.errors + result.unexpectedSuccesses]

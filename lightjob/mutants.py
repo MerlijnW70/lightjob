@@ -238,7 +238,7 @@ def selected_tests(mutant, clone, coverage):
     ids = set()
     for line in {mutant.line, mutant.stmt_line}:
         ids.update(hits.get(str(line), []))
-    order = [test["id"] for test in coverage["tests"]]
+    order = [test["id"] for test in sorted(coverage["tests"], key=lambda test: test["seconds"])]
     if IMPORT in ids:
         return order
     return [test_id for test_id in order if test_id in ids]
@@ -251,6 +251,11 @@ def norm(path):
 def time_limit(tests, coverage):
     seconds = {test["id"]: test["seconds"] for test in coverage["tests"]}
     return 2 * sum(seconds[t] for t in tests) + 1
+
+
+def test_limits(tests, coverage):
+    seconds = {test["id"]: test["seconds"] for test in coverage["tests"]}
+    return {t: 2 * seconds[t] + 1 for t in tests}
 
 
 def describe(mutant):
@@ -312,12 +317,14 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
         source.write_text(mutant.source, encoding="utf-8", newline="")
         limit = time_limit(tests, coverage)
         ran = run_harness({"mode": "run", "argv": argv, "tests": tests, "target": norm(Path(clone) / mutant.file),
-                           "source": str(source)}, folder, f"mutant-{index + 1}", clone, run_env, limit,
+                           "source": str(source), "limits": test_limits(tests, coverage)}, folder, f"mutant-{index + 1}", clone, run_env, limit,
                           Path(log_root) / "mutants" / f"{index + 1}.log")
         entry = {**describe(mutant), "tests": len(tests), "limit": round(limit, 3), "seconds": ran["seconds"],
                  "cached": False}
         if ran["timed_out"]:
             entry.update(verdict="killed", reason="timeout")
+        elif ran["outcome"] is not None and ran["outcome"].get("timeout"):
+            entry.update(verdict="killed", reason="timeout", test=ran["outcome"]["timeout"])
         elif ran["exit_code"] == 0:
             entry.update(verdict="survived")
         elif ran["outcome"] is None:
