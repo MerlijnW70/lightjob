@@ -702,7 +702,7 @@ class UnitTests(unittest.TestCase):
             parse_spec(make_spec(["comments: forbidden", "cargo test"]))
 
     def test_repository_holds_no_comment_or_docstring(self):
-        paths = sorted((ROOT / "lightjob").glob("*.py")) + sorted((ROOT / "tests").glob("*.py"))
+        paths = [path for folder in ("lightjob", "tests", "bench") for path in sorted((ROOT / folder).glob("*.py"))]
         self.assertTrue(paths)
         for path in paths:
             source = path.read_text(encoding="utf-8")

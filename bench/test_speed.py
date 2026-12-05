@@ -4,13 +4,15 @@ import time
 import unittest
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+
 from lightjob.jobs import Lightjob
 from test_lightjob import git
 from test_mutants import mutant_spec
 
-ROOT = Path(__file__).resolve().parents[1]
 LIMIT_SECONDS = 60
-REAL_GATE = ["warm: true", "mutants: 10", "python -m compileall -q lightjob tests",
+REAL_GATE = ["warm: true", "mutants: 10", "python -m compileall -q lightjob tests bench",
              "python -m unittest discover -s tests -v"]
 
 
@@ -22,8 +24,7 @@ class MutantSpeedTests(unittest.TestCase):
             for folder, pattern in (("lightjob", "*.py"), ("tests", "*.py"), ("docs", "*.md")):
                 (repo / folder).mkdir(parents=True)
                 for path in sorted((ROOT / folder).glob(pattern)):
-                    if path.resolve() != Path(__file__).resolve():
-                        (repo / folder / path.name).write_bytes(path.read_bytes())
+                    (repo / folder / path.name).write_bytes(path.read_bytes())
             judge_text = (ROOT / "lightjob" / "judge.py").read_text(encoding="utf-8")
             start = judge_text.index("def glob_regex(pattern):")
             end = judge_text.index("def outside_scope(")
