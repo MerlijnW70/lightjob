@@ -8,6 +8,17 @@ from . import judge
 from .store import LightjobError, Store, read_json, sha256_bytes, sha256_file, write_atomic, write_json
 
 
+RULES = (
+    "English only.",
+    "No comments and no docstrings, unless the gate says `comments: allowed`.",
+    "No skipped tests, no special cases for tests, no TODOs.",
+    "Every number written comes from a command that was run.",
+    "Each deviation names the requirement or edge case it touches (`R<n>` or `E<n>`), or `none`.",
+    "Commit only source files.",
+    "Never change the job's repository itself; work in a clone.",
+)
+
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -61,6 +72,7 @@ class Lightjob:
         self._spec_matches_commit(repo_path, sha, rel)
         committed = self._committed_spec(repo_path, sha, rel)
         judge.parse_spec(committed.decode("utf-8", errors="replace"))
+        judge.check_brief(committed.decode("utf-8", errors="replace"))
 
         job_id = self.store.new_job_id()
         job = {
@@ -204,6 +216,12 @@ class Lightjob:
             failed = [name for name in ("apply", "scope", "gate") if not report["checks"][name]["passed"]]
             if failed:
                 raise LightjobError(f"a pass is refused: the {', '.join(failed)} check(s) failed; record a fail instead")
+            unreferenced = [item["id"] for item in report["open_items"] if item.get("unreferenced")]
+            if unreferenced:
+                raise LightjobError(
+                    f"a pass is refused: deviations that name no R or E id: {', '.join(unreferenced)}; "
+                    "record a fail so the worker names the requirement or edge case each deviation touches"
+                )
             missing = [item["id"] for item in report["open_items"] if item["id"] not in answers]
             if missing:
                 raise LightjobError(f"a pass is refused: open items without an answer: {', '.join(missing)}")
@@ -267,6 +285,62 @@ class Lightjob:
         self.store.save_job(job)
         return payment
 
+
+    def brief(self, job_id):
+        job = self.store.load_job(str(job_id))
+        spec = job["spec"]
+        committed = self._committed_spec(job["repo"], job["commit"], spec["rel"])
+        if sha256_bytes(committed) != spec["commit_sha256"]:
+            raise LightjobError(
+                f"spec sha256 mismatch: {spec['rel']} at {job['commit']} is now {sha256_bytes(committed)}, "
+                f"the job was posted with {spec['commit_sha256']}"
+            )
+        text = committed.decode("utf-8", errors="replace")
+        gate = judge.parse_spec(text)
+        parsed = judge.parse_brief(text)
+        patches = f"git format-patch {job['commit']}..HEAD"
+        return {
+            "job": job["id"],
+            "title": job["title"],
+            "repo": job["repo"],
+            "commit": job["commit"],
+            "base": job["commit"],
+            "spec_sha256": spec["sha256"],
+            "requirements": parsed["requirements"],
+            "edge_cases": parsed["edge_cases"],
+            "examples": parsed["examples"],
+            "scope": gate.scope,
+            "gate": {"commands": gate.commands, "timeout": gate.timeout, "warm": gate.warm, "keep": gate.keep,
+                     "siblings": gate.siblings, "comments_allowed": gate.comments_allowed},
+            "env": judge.parse_env(text),
+            "rules": list(RULES),
+            "deliver": {
+                "directory": {"patches/": patches, "notes.md": "what was built, the gate result and a Deviations "
+                              "section", "gate.log": "the output of the gate commands"},
+                "patches": patches,
+                "call": {"tool": "job_deliver", "arguments": {"job": job["id"], "dir": "<the delivery directory>"}},
+                "text": f"Make a directory holding patches/ from {patches}, notes.md and gate.log, "
+                        f"then call job_deliver(job=\"{job['id']}\", dir=<that directory>).",
+            },
+            "rounds": self.rounds(job),
+        }
+
+    @staticmethod
+    def rounds(job):
+        rounds = []
+        for delivery in job["deliveries"]:
+            verdict = next((v for v in job["verdicts"] if v["delivery"] == delivery["n"]), None)
+            answers = verdict["answers"] if verdict else []
+            rounds.append({
+                "delivery": delivery["n"],
+                "sha256": delivery["sha256"],
+                "delivered": delivery["delivered"],
+                "verdict": None if verdict is None else ("pass" if verdict["pass"] else "fail"),
+                "reason": verdict["reason"] if verdict else None,
+                "accepted": [a for a in answers if a["accept"]],
+                "rejected": [a for a in answers if not a["accept"]],
+            })
+        return rounds
 
     def status(self, job_id=None):
         if job_id is None:

@@ -12,8 +12,8 @@ import unittest
 from pathlib import Path
 
 from lightjob.jobs import Lightjob
-from lightjob.judge import (comment_hits, deviation_lines, glob_regex, outside_scope, parse_env, parse_spec,
-                            shortcut_hits)
+from lightjob.judge import (check_brief, comment_hits, deviation_lines, deviation_refs, glob_regex, outside_scope,
+                            parse_brief, parse_env, parse_examples, parse_spec, shortcut_hits)
 from lightjob.store import LightjobError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,12 +31,16 @@ GATE_ANSWER = (
 FENCE = "```"
 
 
-def make_spec(gate_lines, extra=()):
+REQUIREMENTS = ("## Requirements", "", "R1: answer() returns 42.", "")
+
+
+def make_spec(gate_lines, extra=(), requirements=REQUIREMENTS):
     return "\n".join([
         "# Answer job",
         "",
         "Make answer() return 42.",
         "",
+        *requirements,
         FENCE + "lightjob-scope",
         "src/**",
         FENCE,
@@ -430,6 +434,189 @@ class NoDeviationTests(JobCase):
         self.assertEqual([(i["kind"], i["text"]) for i in items], [("deviation", "Changed X.")])
 
 
+BRIEF_KEYS = ["job", "title", "repo", "commit", "base", "spec_sha256", "requirements", "edge_cases", "examples",
+              "scope", "gate", "env", "rules", "deliver", "rounds"]
+FULL_REQUIREMENTS = (
+    "## Requirements",
+    "",
+    "Intro text that is no item.",
+    "R1: answer() returns 42.",
+    "It stays an int.",
+    "",
+    "R2: answer() takes no argument.",
+    FENCE,
+    "R3: inside a fence",
+    FENCE,
+    "",
+    "## Edge cases",
+    "",
+    "E1: called twice gives 42 twice.",
+    "",
+    "### Notes",
+    "",
+    "R4: under another heading",
+    "",
+    FENCE + "lightjob-examples",
+    "answer() => 42",
+    "f(a => b) => x => y",
+    FENCE,
+    "",
+)
+
+
+class BriefTests(JobCase):
+    def spec_text(self):
+        return make_spec(self.gate_lines, [FENCE + "lightjob-env", "LJ_FLAG=on", FENCE, ""], FULL_REQUIREMENTS)
+
+    def test_brief_gives_the_work_and_rules_of_the_job(self):
+        brief = self.app.brief(self.job)
+        self.assertEqual(list(brief), BRIEF_KEYS)
+        self.assertEqual(brief["job"], self.job)
+        self.assertEqual(brief["title"], "answer")
+        self.assertEqual(brief["commit"], self.commit)
+        self.assertEqual(brief["base"], self.commit)
+        self.assertEqual(Path(brief["repo"]), self.repo.resolve())
+        self.assertEqual(brief["spec_sha256"], self.app.store.load_job(self.job)["spec"]["sha256"])
+        self.assertEqual(brief["requirements"], [
+            {"id": "R1", "text": "answer() returns 42.\nIt stays an int."},
+            {"id": "R2", "text": "answer() takes no argument."},
+        ])
+        self.assertEqual(brief["edge_cases"], [{"id": "E1", "text": "called twice gives 42 twice."}])
+        self.assertEqual(brief["examples"], [{"call": "answer()", "expect": "42"},
+                                             {"call": "f(a", "expect": "b) => x => y"}])
+        self.assertEqual(brief["scope"], ["src/**"])
+        self.assertEqual(brief["gate"]["commands"], [GATE_ANSWER])
+        self.assertFalse(brief["gate"]["comments_allowed"])
+        self.assertEqual(brief["env"], {"LJ_FLAG": "on"})
+        self.assertEqual(len(brief["rules"]), 7)
+        self.assertIn("English only.", brief["rules"])
+        self.assertIn(f"git format-patch {self.commit}..HEAD", brief["deliver"]["text"])
+        self.assertEqual(brief["deliver"]["patches"], f"git format-patch {self.commit}..HEAD")
+        self.assertEqual(sorted(brief["deliver"]["directory"]), ["gate.log", "notes.md", "patches/"])
+        self.assertEqual(brief["deliver"]["call"]["tool"], "job_deliver")
+        self.assertEqual(brief["deliver"]["call"]["arguments"]["job"], self.job)
+        self.assertEqual(brief["rounds"], [])
+
+    def test_rules_are_the_same_for_every_job(self):
+        first = self.app.brief(self.job)["rules"]
+        other = self.app.post("docs/spec.md", str(self.repo), self.commit, 3, "again")["id"]
+        self.assertEqual(self.app.brief(other)["rules"], first)
+
+    def test_rounds_list_every_delivery_oldest_first(self):
+        notes = "# Notes\n\n## Deviations\n\nR1: returns 42 as an int\n"
+        self.app.deliver(self.job, self.delivery(self.good_files(), notes=notes))
+        items = self.app.judge(self.job)["open_items"]
+        self.app.verdict(self.job, False, "the deviation is not needed",
+                         [{"id": items[0]["id"], "accept": False, "why": "R1 already says it"}])
+        self.app.deliver(self.job, self.delivery(self.good_files()))
+        self.app.judge(self.job)
+        self.app.verdict(self.job, True, "", [])
+        self.app.deliver(self.job, self.delivery(self.good_files()))
+        rounds = self.app.brief(self.job)["rounds"]
+        self.assertEqual([r["delivery"] for r in rounds], [1, 2, 3])
+        self.assertEqual([r["verdict"] for r in rounds], ["fail", "pass", None])
+        self.assertEqual([r["reason"] for r in rounds], ["the deviation is not needed", "", None])
+        self.assertEqual(rounds[0]["rejected"], [{"id": items[0]["id"], "accept": False, "why": "R1 already says it"}])
+        self.assertEqual(rounds[0]["accepted"], [])
+        self.assertEqual(rounds[1]["accepted"], [])
+        self.assertEqual(len(rounds[2]["sha256"]), 64)
+
+    def test_brief_on_an_unknown_job_names_the_job(self):
+        with self.assertRaisesRegex(LightjobError, "job 99 does not exist"):
+            self.app.brief("99")
+
+
+class BareBriefTests(JobCase):
+    def test_spec_without_edge_cases_or_examples_gives_empty_lists(self):
+        brief = self.app.brief(self.job)
+        self.assertEqual(brief["requirements"], [{"id": "R1", "text": "answer() returns 42."}])
+        self.assertEqual(brief["edge_cases"], [])
+        self.assertEqual(brief["examples"], [])
+
+
+class PostRequirementsTests(JobCase):
+    def post_spec(self, text):
+        (self.repo / "docs" / "other.md").write_text(text, encoding="utf-8")
+        git(["add", "-A"], self.repo)
+        git(["commit", "--quiet", "-m", "other spec"], self.repo)
+        return self.app.post("docs/other.md", str(self.repo), git(["rev-parse", "HEAD"], self.repo), 1, "other")
+
+    def test_post_refuses_a_spec_without_requirements(self):
+        with self.assertRaisesRegex(LightjobError, "no ## Requirements section"):
+            self.post_spec(make_spec([GATE_ANSWER], requirements=()))
+        fenced = (FENCE, "## Requirements", "R1: inside a fence", FENCE, "")
+        with self.assertRaisesRegex(LightjobError, "no ## Requirements section"):
+            self.post_spec(make_spec([GATE_ANSWER], requirements=fenced))
+
+    def test_post_refuses_two_items_with_the_same_id(self):
+        twice = ("## Requirements", "R1: one", "R2: two", "R1: one again", "")
+        with self.assertRaisesRegex(LightjobError, "same id: R1"):
+            self.post_spec(make_spec([GATE_ANSWER], requirements=twice))
+        edge = ("## Requirements", "R1: one", "## Edge cases", "E2: a", "E2: b", "")
+        with self.assertRaisesRegex(LightjobError, "same id: E2"):
+            self.post_spec(make_spec([GATE_ANSWER], requirements=edge))
+
+    def test_post_accepts_an_empty_requirements_section(self):
+        posted = self.post_spec(make_spec([GATE_ANSWER], requirements=("## Requirements", "")))
+        self.assertEqual(self.app.brief(posted["id"])["requirements"], [])
+
+
+class DeviationRefTests(JobCase):
+    def test_deviation_items_carry_refs_and_unreferenced(self):
+        notes = ("# Notes\n\n## Deviations\n\n- R3: split at first arrow only\n- used another base\n"
+                 "- R2, E1: changed the format\n- none\n")
+        self.app.deliver(self.job, self.delivery(self.good_files(), notes=notes))
+        items = self.app.judge(self.job)["open_items"]
+        found = [(i["text"], i["refs"], i["unreferenced"]) for i in items if i["kind"] == "deviation"]
+        self.assertEqual(found, [("- R3: split at first arrow only", ["R3"], False),
+                                 ("- used another base", [], True),
+                                 ("- R2, E1: changed the format", ["R2", "E1"], False)])
+
+    def test_pass_is_refused_while_a_deviation_names_no_id(self):
+        notes = "# Notes\n\n## Deviations\n\nR1: kept 42\nused another base\n"
+        self.app.deliver(self.job, self.delivery(self.good_files(), notes=notes))
+        items = self.app.judge(self.job)["open_items"]
+        accepted = [{"id": i["id"], "accept": True, "why": "fine"} for i in items]
+        unreferenced = [i["id"] for i in items if i["unreferenced"]]
+        with self.assertRaisesRegex(LightjobError, "name no R or E id: " + unreferenced[0]):
+            self.app.verdict(self.job, True, "", accepted)
+        self.app.verdict(self.job, False, "name the id of each deviation", accepted)
+        notes = "# Notes\n\n## Deviations\n\nR1: kept 42\nE1: used another base\n"
+        self.app.deliver(self.job, self.delivery(self.good_files(), notes=notes))
+        items = self.app.judge(self.job)["open_items"]
+        accepted = [{"id": i["id"], "accept": True, "why": "fine"} for i in items]
+        self.assertEqual(self.app.verdict(self.job, True, "", accepted)["verdict"]["pass"], True)
+
+
+class BriefUnitTests(unittest.TestCase):
+    def test_deviation_refs(self):
+        self.assertEqual(deviation_refs("R2, E1: changed the format"), ["R2", "E1"])
+        self.assertEqual(deviation_refs("R3: split at first arrow only"), ["R3"])
+        self.assertEqual(deviation_refs("used another base"), [])
+        self.assertEqual(deviation_refs("R12 and R12 again, not PR3 or R4x or r5"), ["R12"])
+
+    def test_examples_split_at_the_first_arrow(self):
+        spec = make_spec(["x"], [FENCE + "lightjob-examples", "a => b => c", "  d  =>  e ", FENCE])
+        self.assertEqual(parse_examples(spec), [{"call": "a", "expect": "b => c"}, {"call": "d", "expect": "e"}])
+        self.assertEqual(parse_examples(make_spec(["x"])), [])
+        with self.assertRaisesRegex(LightjobError, "has no ' => '"):
+            parse_examples(make_spec(["x"], [FENCE + "lightjob-examples", "a->b", FENCE]))
+
+    def test_items_stop_at_the_next_heading_and_skip_fences(self):
+        spec = "\n".join(["# T", "## Requirements", "R1: a", "b", FENCE + "text", "R9: fenced", "c", FENCE, "d",
+                          "# Top", "e", "## Requirements", "R2: again", "## Edge cases", "E1: x", "  y  "])
+        brief = parse_brief(spec)
+        self.assertEqual(brief["requirements"], [{"id": "R1", "text": "a\nb\nd"}, {"id": "R2", "text": "again"}])
+        self.assertEqual(brief["edge_cases"], [{"id": "E1", "text": "x\ny"}])
+        self.assertEqual(check_brief(spec)["requirements"][1]["id"], "R2")
+
+    def test_own_spec_parses(self):
+        brief = check_brief((ROOT / "docs" / "spec-brief.md").read_text(encoding="utf-8"))
+        self.assertEqual([i["id"] for i in brief["requirements"]], [f"R{n}" for n in range(1, 10)])
+        self.assertEqual([i["id"] for i in brief["edge_cases"]], ["E1", "E2", "E3", "E4"])
+        self.assertEqual(len(brief["examples"]), 3)
+
+
 class UnitTests(unittest.TestCase):
     def test_globs(self):
         self.assertTrue(glob_regex("lightjob/**").match("lightjob/a/b.py"))
@@ -579,7 +766,7 @@ class McpTests(unittest.TestCase):
                 send({"jsonrpc": "2.0", "method": "notifications/initialized"})
                 listed = ask({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
                 names = sorted(t["name"] for t in listed["result"]["tools"])
-                self.assertEqual(names, ["job_deliver", "job_judge", "job_pay", "job_post",
+                self.assertEqual(names, ["job_brief", "job_deliver", "job_judge", "job_pay", "job_post",
                                          "job_status", "job_verdict"])
                 called = ask({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                               "params": {"name": "job_status", "arguments": {}}})
@@ -589,6 +776,10 @@ class McpTests(unittest.TestCase):
                                "params": {"name": "job_pay", "arguments": {"job": "7"}}})
                 self.assertTrue(missing["result"]["isError"])
                 self.assertIn("job_status", missing["result"]["content"][0]["text"])
+                brief = ask({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                             "params": {"name": "job_brief", "arguments": {"job": "7"}}})
+                self.assertTrue(brief["result"]["isError"])
+                self.assertIn("job 7 does not exist", brief["result"]["content"][0]["text"])
                 unknown = ask({"jsonrpc": "2.0", "id": 5, "method": "nope"})
                 self.assertEqual(unknown["error"]["code"], -32601)
             finally:

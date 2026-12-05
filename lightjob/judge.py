@@ -132,6 +132,77 @@ def parse_env(text):
     return env
 
 
+FENCE_LINE = re.compile(r"\s{0,3}```")
+HEADING_LINE = re.compile(r"\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
+ITEM_REF = re.compile(r"\b[RE][0-9]+\b")
+EXAMPLE_SPLIT = " => "
+
+
+def spec_items(text, heading, letter):
+    item_line = re.compile(re.escape(letter) + r"([0-9]+):\s+(\S.*)")
+    items = None
+    current = None
+    inside = False
+    fenced = False
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if FENCE_LINE.match(line):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        found = HEADING_LINE.match(line)
+        if found:
+            inside = found.group(1) == "##" and found.group(2) == heading
+            if inside and items is None:
+                items = []
+            current = None
+            continue
+        if not inside:
+            continue
+        start = item_line.match(line.strip())
+        if start:
+            current = {"id": letter + start.group(1), "text": start.group(2).strip()}
+            items.append(current)
+        elif current is not None and line.strip():
+            current["text"] += "\n" + line.strip()
+    return items
+
+
+def parse_examples(text):
+    examples = []
+    for line in fenced_block(text, "lightjob-examples") or []:
+        call, sep, expect = line.partition(EXAMPLE_SPLIT)
+        if not sep:
+            raise LightjobError(
+                f"the ```lightjob-examples line {line!r} has no ' => '; write one example per line as "
+                "<call> => <expect>"
+            )
+        examples.append({"call": call.strip(), "expect": expect.strip()})
+    return examples
+
+
+def parse_brief(text):
+    requirements = spec_items(text, "Requirements", "R")
+    edge_cases = spec_items(text, "Edge cases", "E")
+    return {"has_requirements": requirements is not None, "requirements": requirements or [],
+            "edge_cases": edge_cases or [], "examples": parse_examples(text)}
+
+
+def check_brief(text):
+    brief = parse_brief(text)
+    if not brief["has_requirements"]:
+        raise LightjobError("the spec has no ## Requirements section; add one with one R<number>: <text> item per line")
+    ids = [item["id"] for item in brief["requirements"] + brief["edge_cases"]]
+    twice = sorted({i for i in ids if ids.count(i) > 1})
+    if twice:
+        raise LightjobError(f"the spec has two items with the same id: {', '.join(twice)}; give each item its own id")
+    return brief
+
+
+def deviation_refs(line):
+    return list(dict.fromkeys(ITEM_REF.findall(line)))
+
+
 def glob_regex(pattern):
     out = []
     i = 0
@@ -474,7 +545,10 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root):
 
     items = [{"kind": "shortcut", **hit} for hit in hits]
     items += [{"kind": "comment", **hit} for hit in comments]
-    items += [{"kind": "deviation", "file": "notes.md", "text": line} for line in deviation_lines(notes)]
+    for line in deviation_lines(notes):
+        refs = deviation_refs(line)
+        items.append({"kind": "deviation", "file": "notes.md", "text": line, "refs": refs,
+                      "unreferenced": not refs})
     for index, item in enumerate(items, start=1):
         item["id"] = f"item-{index}"
     return {"checks": checks, "open_items": items, "work": str(work), "clone": clone_record,

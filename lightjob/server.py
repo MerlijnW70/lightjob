@@ -85,6 +85,17 @@ TOOLS = [
         },
     },
     {
+        "name": "job_brief",
+        "description": "The exact work and rules of a job: requirements, edge cases, examples, scope, gate, "
+                       "rules, delivery instructions and earlier rounds.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job": JOB},
+            "required": ["job"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "job_status",
         "description": "Without job: all jobs with state, rounds and bounty. With job: its full history.",
         "inputSchema": {"type": "object", "properties": {"job": JOB}, "additionalProperties": False},
@@ -105,6 +116,8 @@ def call_tool(app, name, args):
         return app.verdict(args.get("job"), args.get("pass"), args.get("reason"), args.get("answers"))
     if name == "job_pay":
         return app.pay(args.get("job"))
+    if name == "job_brief":
+        return app.brief(args.get("job"))
     return app.status(args.get("job"))
 
 
@@ -112,7 +125,7 @@ def tool_result(app, params):
     name = params.get("name")
     args = params.get("arguments") or {}
     if name not in TOOL_NAMES:
-        return error_content(f"unknown tool {name!r}; tools/list gives the six job_ tools")
+        return error_content(f"unknown tool {name!r}; tools/list gives the seven job_ tools")
     if not isinstance(args, dict):
         return error_content("arguments must be an object")
     allowed = set(TOOL_NAMES[name]["inputSchema"]["properties"])
