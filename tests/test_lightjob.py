@@ -798,6 +798,33 @@ class UnitTests(unittest.TestCase):
         hits = shortcut_hits(diff)
         self.assertEqual([(h["file"], h["line"]) for h in hits], [("tests/test_a.py", 1)])
 
+    def test_skip_constructs_are_flagged_and_words_in_names_or_strings_are_not(self):
+        flagged = [
+            ("tests/test_a.py", "@unittest.skip(\"x\")", ["@unittest.skip"]),
+            ("tests/test_a.py", "        self.skipTest(\"x\")", ["self.skipTest("]),
+            ("tests/test_a.py", "@pytest.mark.xfail", ["@pytest.mark.xfail"]),
+            ("tests/test_a.py", "@unittest.skipIf(slow, \"x\")", ["@unittest.skipIf"]),
+            ("tests/test_a.py", "    pytest.xfail(\"x\")", ["pytest.xfail("]),
+            ("tests/test_a.py", "    unittest.skipUnless(fast, \"x\")(case)", ["unittest.skipUnless("]),
+            ("tests/app.test.js", "it.skip(\"adds\", () => {});", ["it.skip("]),
+            ("tests/app_test.go", "\tt.Skip(\"slow\")", ["t.Skip("]),
+        ]
+        quiet = [
+            ("tests/test_a.py", "        self.assertEqual(check[\"skipped_files\"], [])"),
+            ("tests/test_a.py", "    disabled = bypass_cache = True"),
+            ("tests/test_a.py", "    note = \"self.skipTest(1) and it.skip( are text here\""),
+            ("tests/test_a.py", "    def skip(self, step):"),
+            ("tests/test_a.py", "    do_skip(1)"),
+        ]
+        diff = []
+        for path, text, _ in flagged:
+            diff += [f"+++ b/{path}", "@@ -0,0 +1 @@", "+" + text]
+        for path, text in quiet:
+            diff += [f"+++ b/{path}", "@@ -0,0 +1 @@", "+" + text]
+        hits = shortcut_hits("\n".join(diff))
+        self.assertEqual([(h["file"], h["text"], h["markers"]) for h in hits],
+                         [(path, text.strip(), markers) for path, text, markers in flagged])
+
     def test_comment_markers_by_language(self):
         diff = "\n".join([
             "+++ b/src/a.rs",

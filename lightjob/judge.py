@@ -33,7 +33,11 @@ C_STYLE_COMMENT_PREFIXES = ("//", "///", "//!", "/*")
 DOCSTRING_OPEN = re.compile(r"[rRuU]?(\"\"\"|''')")
 HEADER_START = re.compile(r"(async\s+def|def|class)\s")
 DIFF_CONTEXT = "--unified=1000000"
-WORDING = re.compile(r"\b(skip\w*|disabl\w*|bypass\w*)", re.IGNORECASE)
+SKIP_NAMES = r"(?:skip|skipTest|skipIf|skipUnless|xfail)"
+SKIP_CONSTRUCT = re.compile(r"@(?:\w+\.)*" + SKIP_NAMES + r"\b"
+                            r"|(?<![\w.])(?<!def )(?:\w+\.)*" + SKIP_NAMES + r"\s*\("
+                            r"|\bt\.Skip(?:Now|f)?\(")
+STRING_LITERAL = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`")
 JUDGE_IDENTITY = ["-c", "user.name=lightjob judge", "-c", "user.email=judge@lightjob.invalid"]
 
 
@@ -291,7 +295,8 @@ def shortcut_hits(diff):
         markers = [m for m in SHORTCUT_MARKERS if m in text]
         near_test = is_test_path(path) or "test" in text.lower()
         if near_test:
-            markers += [w for w in dict.fromkeys(m.group(0) for m in WORDING.finditer(text))]
+            code = STRING_LITERAL.sub("\"\"", text)
+            markers += [w for w in dict.fromkeys(m.group(0) for m in SKIP_CONSTRUCT.finditer(code))]
         if markers:
             hits.append({"file": path, "line": line_no, "text": text.strip(), "markers": markers})
     return hits
