@@ -3,6 +3,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -15,6 +16,9 @@ from .store import LightjobError, sha256_file
 DEFAULT_TIMEOUT = 1800
 DEFAULT_MUTANTS = 3
 DEFAULT_BUDGET = 60
+MIN_REPEAT = 2
+MAX_REPEAT = 50
+MAX_LOAD = 256
 
 SHORTCUT_MARKERS = (
     "TODO",
@@ -104,6 +108,8 @@ class GateSpec:
     fast: list = field(default_factory=list)
     mutants: int = DEFAULT_MUTANTS
     mutants_budget: float = DEFAULT_BUDGET
+    repeat: int = 0
+    load: int = 0
 
 
 SIBLING = re.compile(r"(?P<name>[A-Za-z0-9._-]+)=(?P<path>.+)@(?P<commit>[^@\s]+)")
@@ -119,7 +125,8 @@ def parse_spec(text):
         raise LightjobError("the spec has no ```lightjob-gate block; add one with one command per line")
     spec = GateSpec(scope=scope, commands=[])
     for line in gate:
-        option = re.fullmatch(r"(timeout|warm|keep|sibling|comments|mutants|mutants-budget|fast):\s*(.*)", line)
+        option = re.fullmatch(r"(timeout|warm|keep|sibling|comments|mutants|mutants-budget|fast|repeat|load)"
+                              r":\s*(.*)", line)
         if option is None:
             spec.commands.append(line)
             continue
@@ -153,6 +160,19 @@ def parse_spec(text):
                 raise LightjobError(f"the gate line {line!r} must read mutants-budget: <s> with s from "
                                     f"{mutants.MIN_BUDGET} to {mutants.MAX_BUDGET} seconds")
             spec.mutants_budget = float(value)
+        elif key == "repeat":
+            if re.fullmatch(r"[0-9]+", value) is None or not MIN_REPEAT <= int(value) <= MAX_REPEAT:
+                raise LightjobError(f"the gate line {line!r} must read repeat: <n> with n from {MIN_REPEAT} to "
+                                    f"{MAX_REPEAT}")
+            spec.repeat = int(value)
+        elif key == "load":
+            if value == "auto":
+                spec.load = max(0, (os.cpu_count() or 1) - 1)
+                continue
+            if re.fullmatch(r"[0-9]+", value) is None or int(value) > MAX_LOAD:
+                raise LightjobError(f"the gate line {line!r} must read load: <k> with k from 0 to {MAX_LOAD}, "
+                                    "or load: auto")
+            spec.load = int(value)
         elif key == "fast":
             if not value:
                 raise LightjobError(f"the gate line {line!r} must name a command after fast:")
@@ -481,6 +501,37 @@ def run_gate_command(command, cwd, timeout, log_path, env=None):
     }
 
 
+def repeat_check(command, cwd, timeout, n, load, log_root, env, started=None):
+    started = [] if started is None else started
+    deadline = time.monotonic() + n * timeout
+    runs = []
+    try:
+        for _ in range(load):
+            started.append(subprocess.Popen([sys.executable, "-c", "while True: pass"], stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        for index in range(n):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            runs.append(run_gate_command(command, cwd, min(timeout, left), log_root / f"repeat-{index + 1}.log", env))
+    finally:
+        for proc in started:
+            proc.kill()
+            proc.wait()
+    failed = [number for number, run in enumerate(runs, start=1) if run["exit_code"] != 0]
+    check = {"passed": not failed and len(runs) == n, "n": n, "load": load, "runs": len(runs), "failed": failed,
+             "seconds": [run["seconds"] for run in runs], "command": command}
+    if failed:
+        check["detail"] = log_tail(runs[failed[0] - 1]["log"])
+    elif len(runs) < n:
+        check["detail"] = f"stopped after {n * timeout} s with {len(runs)} of {n} runs done"
+    return check
+
+
+def log_tail(path):
+    return "\n".join(Path(path).read_text(encoding="utf-8", errors="replace").splitlines()[-20:])
+
+
 def unpack_delivery(tar_path, dest):
     patches = []
     notes = ""
@@ -619,6 +670,8 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root, mut
         ]
         passed = all(r["exit_code"] == 0 for r in results)
         checks["gate"] = {"passed": passed, "timeout": timeout, "env": sorted(env), "commands": results}
+        if passed and gate.repeat:
+            checks["repeat"] = repeat_check(commands[-1], clone, timeout, gate.repeat, gate.load, log_root, env)
         diff = git(
             ["diff", DIFF_CONTEXT, "--no-color", "--no-ext-diff", "--no-renames",
              "--src-prefix=a/", "--dst-prefix=b/", job["commit"], "HEAD"],

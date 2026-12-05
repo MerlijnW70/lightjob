@@ -223,7 +223,8 @@ class Lightjob:
         if passed:
             if report is None or report["delivery_sha256"] != delivery["sha256"]:
                 raise LightjobError(f"no judge report for delivery {n}; call job_judge first")
-            failed = [name for name in ("apply", "scope", "gate") if not report["checks"][name]["passed"]]
+            failed = [name for name in ("apply", "scope", "gate", "repeat")
+                      if name in report["checks"] and not report["checks"][name]["passed"]]
             if failed:
                 raise LightjobError(f"a pass is refused: the {', '.join(failed)} check(s) failed; record a fail instead")
             unreferenced = [item["id"] for item in report["open_items"] if item.get("unreferenced")]
