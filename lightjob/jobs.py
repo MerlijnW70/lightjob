@@ -176,7 +176,8 @@ class Lightjob:
             )
         job_dir = self.store.job_dir(job["id"])
         result = judge.judge_delivery(job, delivery, committed.decode("utf-8", errors="replace"),
-                                      job_dir / "work", job_dir / "logs" / str(n), job_dir / "warm")
+                                      job_dir / "work", job_dir / "logs" / str(n), job_dir / "warm",
+                                      job_dir / "mutants.json")
         report = {
             "job": job["id"],
             "delivery": n,
@@ -299,6 +300,10 @@ class Lightjob:
         gate = judge.parse_spec(text)
         parsed = judge.parse_brief(text)
         patches = f"git format-patch {job['commit']}..HEAD"
+        gate_brief = {"commands": gate.commands, "timeout": gate.timeout, "warm": gate.warm, "keep": gate.keep,
+                      "siblings": gate.siblings, "comments_allowed": gate.comments_allowed}
+        if gate.mutants is not None:
+            gate_brief["mutants"] = gate.mutants
         return {
             "job": job["id"],
             "title": job["title"],
@@ -310,8 +315,7 @@ class Lightjob:
             "edge_cases": parsed["edge_cases"],
             "examples": parsed["examples"],
             "scope": gate.scope,
-            "gate": {"commands": gate.commands, "timeout": gate.timeout, "warm": gate.warm, "keep": gate.keep,
-                     "siblings": gate.siblings, "comments_allowed": gate.comments_allowed},
+            "gate": gate_brief,
             "env": judge.parse_env(text),
             "rules": list(RULES),
             "deliver": {

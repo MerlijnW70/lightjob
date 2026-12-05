@@ -1,0 +1,346 @@
+import ast
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import judge
+from .store import read_json, write_json
+
+HARNESS = Path(__file__).resolve().with_name("mutharness.py")
+IMPORT = "<import>"
+MIN_MUTANTS = 1
+MAX_MUTANTS = 100
+COMPARE_SWAPS = {
+    ast.Lt: ("<", "<="),
+    ast.LtE: ("<=", "<"),
+    ast.Gt: (">", ">="),
+    ast.GtE: (">=", ">"),
+    ast.Eq: ("==", "!="),
+    ast.NotEq: ("!=", "=="),
+}
+BOOL_SWAPS = {ast.And: ("and", "or"), ast.Or: ("or", "and")}
+RANK = {"compare": 0, "boolop": 1, "not": 2, "bool": 3, "int": 4, "return": 5, "delete": 6}
+BLOCK_FIELDS = ("body", "orelse", "finalbody")
+PYTHON_NAMES = re.compile(r"(python[0-9.]*|py)(\.exe)?", re.IGNORECASE)
+
+
+@dataclass
+class Mutant:
+    file: str
+    line: int
+    stmt_line: int
+    kind: str
+    col: int
+    operator: str
+    original: str
+    mutated: str
+    source: str
+    sha256: str
+
+    def key(self):
+        return f"{self.sha256}:{self.line}:{self.operator}"
+
+
+def mutant_paths(diff):
+    lines = {}
+    for path, line_no, _ in judge.added_lines(diff):
+        if path.endswith(".py") and "tests" not in path.split("/")[:-1]:
+            lines.setdefault(path, set()).add(line_no)
+    return lines
+
+
+def split_lines(text):
+    return re.findall(r"[^\n]*\n|[^\n]+$", text)
+
+
+def walk(node, stmt_line, in_fstring):
+    for child in ast.iter_child_nodes(node):
+        line = child.lineno if isinstance(child, ast.stmt) else stmt_line
+        fstring = in_fstring or isinstance(child, ast.JoinedStr)
+        yield child, line, fstring
+        yield from walk(child, line, fstring)
+
+
+def segment(lines, lineno, start, end):
+    return lines[lineno - 1].encode("utf-8")[start:end].decode("utf-8", errors="replace")
+
+
+def swap_between(lines, left, right, old, new):
+    if left.end_lineno != right.lineno:
+        return None
+    text = segment(lines, right.lineno, left.end_col_offset, right.col_offset)
+    if text.strip(" \t()") != old:
+        return None
+    return right.lineno, left.end_col_offset, right.col_offset, text.replace(old, new, 1)
+
+
+def edits(tree, lines):
+    yield from deletions(tree, lines)
+    for node, stmt_line, in_fstring in walk(tree, 1, False):
+        if in_fstring:
+            continue
+        if isinstance(node, ast.Compare):
+            for index, op in enumerate(node.ops):
+                swap = COMPARE_SWAPS.get(type(op))
+                left = node.left if index == 0 else node.comparators[index - 1]
+                found = swap and swap_between(lines, left, node.comparators[index], *swap)
+                if found:
+                    yield stmt_line, "compare", f"{swap[0]} -> {swap[1]}", found
+        elif isinstance(node, ast.BoolOp):
+            swap = BOOL_SWAPS[type(node.op)]
+            for left, right in zip(node.values, node.values[1:]):
+                found = swap_between(lines, left, right, *swap)
+                if found:
+                    yield stmt_line, "boolop", f"{swap[0]} -> {swap[1]}", found
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            if node.lineno == node.operand.lineno:
+                text = segment(lines, node.lineno, node.col_offset, node.operand.col_offset)
+                if text.strip(" \t()") == "not":
+                    yield stmt_line, "not", "not x -> x", (node.lineno, node.col_offset, node.operand.col_offset,
+                                                           text.replace("not", "", 1))
+        elif isinstance(node, ast.Constant) and node.lineno == node.end_lineno:
+            text = segment(lines, node.lineno, node.col_offset, node.end_col_offset)
+            place = (node.lineno, node.col_offset, node.end_col_offset)
+            if node.value is True or node.value is False:
+                if text == str(node.value):
+                    flipped = str(not node.value)
+                    yield stmt_line, "bool", f"{text} -> {flipped}", (*place, flipped)
+            elif type(node.value) is int:
+                yield stmt_line, "int", f"{text} -> {node.value + 1}", (*place, str(node.value + 1))
+        elif isinstance(node, ast.Return) and node.value is not None:
+            value = node.value
+            if not (isinstance(value, ast.Constant) and value.value is None) and \
+                    value.lineno == value.end_lineno == node.lineno:
+                yield stmt_line, "return", "return -> return None", (node.lineno, value.col_offset,
+                                                                      value.end_col_offset, "None")
+        yield from deletions(node, lines)
+
+
+def deletions(node, lines):
+    blocks = [getattr(node, name) for name in BLOCK_FIELDS if isinstance(getattr(node, name, None), list)]
+    for block in blocks:
+        statements = [s for s in block if isinstance(s, ast.stmt)]
+        if len(statements) < 2:
+            continue
+        for stmt in statements:
+            if stmt.lineno != stmt.end_lineno or isinstance(stmt, ast.Pass):
+                continue
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                continue
+            if getattr(stmt, "decorator_list", None):
+                continue
+            text = segment(lines, stmt.lineno, stmt.col_offset, stmt.end_col_offset)
+            if lines[stmt.lineno - 1].strip() != text.strip():
+                continue
+            yield stmt.lineno, "delete", "delete statement", (stmt.lineno, stmt.col_offset, stmt.end_col_offset,
+                                                              "pass")
+
+
+def file_mutants(path, data, wanted):
+    try:
+        text = data.decode("utf-8")
+        tree = ast.parse(text, filename=path)
+    except (UnicodeDecodeError, SyntaxError, ValueError):
+        return []
+    lines = split_lines(text)
+    sha = hashlib.sha256(data).hexdigest()
+    found = []
+    for stmt_line, kind, operator, (lineno, start, end, new) in edits(tree, lines):
+        if lineno not in wanted:
+            continue
+        raw = lines[lineno - 1].encode("utf-8")
+        changed = (raw[:start] + new.encode("utf-8") + raw[end:]).decode("utf-8")
+        source = "".join(lines[:lineno - 1] + [changed] + lines[lineno:])
+        found.append(Mutant(file=path, line=lineno, stmt_line=stmt_line, kind=kind, col=start, operator=operator,
+                            original=lines[lineno - 1].rstrip("\r\n"), mutated=changed.rstrip("\r\n"),
+                            source=source, sha256=sha))
+    found.sort(key=lambda m: (m.line, RANK[m.kind], m.col, m.operator))
+    seen = {}
+    for mutant in found:
+        count = seen[(mutant.line, mutant.operator)] = seen.get((mutant.line, mutant.operator), 0) + 1
+        if count > 1:
+            mutant.operator = f"{mutant.operator} #{count}"
+    return found
+
+
+def compiles(mutant):
+    try:
+        compile(mutant.source, mutant.file, "exec", dont_inherit=True)
+    except (SyntaxError, ValueError):
+        return False
+    return True
+
+
+def make_mutants(clone, lines, n):
+    chosen = []
+    for path in sorted(lines):
+        full = Path(clone) / path
+        if not full.is_file():
+            continue
+        for mutant in file_mutants(path, full.read_bytes(), lines[path]):
+            if len(chosen) >= n:
+                return chosen
+            if compiles(mutant):
+                chosen.append(mutant)
+    return chosen
+
+
+def unittest_args(commands):
+    for command in reversed(commands):
+        try:
+            words = shlex.split(command)
+        except ValueError:
+            continue
+        if len(words) >= 3 and PYTHON_NAMES.fullmatch(os.path.basename(words[0])) and words[1:3] == ["-m", "unittest"]:
+            return words[3:]
+    return None
+
+
+def run_harness(request, folder, name, cwd, env, timeout, log_path):
+    folder.mkdir(parents=True, exist_ok=True)
+    out = folder / f"{name}.out.json"
+    request = {**request, "out": str(out)}
+    request_path = folder / f"{name}.json"
+    request_path.write_text(json.dumps(request), encoding="utf-8")
+    options = {}
+    if os.name == "nt":
+        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        options["start_new_session"] = True
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    start = time.monotonic()
+    timed_out = False
+    with open(log_path, "wb") as log:
+        proc = subprocess.Popen([sys.executable, str(HARNESS), str(request_path)], cwd=cwd, env=env,
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **options)
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            judge.kill_tree(proc)
+            proc.wait()
+            code = None
+            timed_out = True
+    outcome = read_json(out) if out.is_file() and not timed_out else None
+    return {"exit_code": code, "timed_out": timed_out, "seconds": round(time.monotonic() - start, 3),
+            "outcome": outcome, "log": str(log_path)}
+
+
+def selected_tests(mutant, clone, coverage):
+    hits = coverage["hits"].get(norm(Path(clone) / mutant.file), {})
+    ids = set()
+    for line in {mutant.line, mutant.stmt_line}:
+        ids.update(hits.get(str(line), []))
+    order = [test["id"] for test in coverage["tests"]]
+    if IMPORT in ids:
+        return order
+    return [test_id for test_id in order if test_id in ids]
+
+
+def norm(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def time_limit(tests, coverage):
+    seconds = {test["id"]: test["seconds"] for test in coverage["tests"]}
+    return 2 * sum(seconds[t] for t in tests) + 1
+
+
+def describe(mutant):
+    return {"file": mutant.file, "line": mutant.line, "operator": mutant.operator, "original": mutant.original,
+            "mutated": mutant.mutated, "key": mutant.key()}
+
+
+def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="auto"):
+    start = time.monotonic()
+    record = {"passed": True, "n": gate.mutants, "made": 0, "killed": 0, "survived": 0, "uncovered": 0,
+              "cached": 0, "seconds": 0.0, "workers": os.cpu_count() or 1, "mutants": []}
+    mutants = make_mutants(clone, mutant_paths(diff), gate.mutants)
+    record["made"] = len(mutants)
+
+    def finish(skipped=None):
+        if skipped:
+            record["skipped"] = skipped
+        record["seconds"] = round(time.monotonic() - start, 3)
+        return record, items
+
+    items = []
+    if not mutants:
+        return finish()
+    argv = unittest_args(gate.commands)
+    if argv is None:
+        return finish("the gate has no python -m unittest command")
+    run_env = {**os.environ, **env, "PYTHONDONTWRITEBYTECODE": "1"}
+    folder = Path(work) / "mutants"
+    targets = sorted({norm(Path(clone) / m.file) for m in mutants})
+    cover = run_harness({"mode": "cover", "argv": argv, "targets": targets, "tracer": tracer}, folder, "cover",
+                        clone, run_env, gate.timeout, Path(log_root) / "mutants" / "cover.log")
+    coverage = cover["outcome"]
+    if coverage is None:
+        return finish(f"the coverage run failed (exit code {cover['exit_code']}, timed out "
+                      f"{cover['timed_out']}); see {cover['log']}")
+    record["coverage"] = {"tracer": coverage["tracer"], "tests": len(coverage["tests"]),
+                          "seconds": cover["seconds"]}
+    if coverage["failed"]:
+        record["coverage"]["failed"] = coverage["failed"]
+        return finish("baseline failing")
+
+    cache = read_json(cache_path) if cache_path is not None and Path(cache_path).is_file() else {}
+    results = [None] * len(mutants)
+    jobs = []
+    for index, mutant in enumerate(mutants):
+        hit = cache.get(mutant.key())
+        if hit is not None:
+            results[index] = {**describe(mutant), **hit, "cached": True}
+            continue
+        tests = selected_tests(mutant, clone, coverage)
+        if not tests:
+            results[index] = {**describe(mutant), "verdict": "uncovered", "tests": 0, "cached": False}
+            continue
+        jobs.append((index, mutant, tests))
+
+    def run_one(job):
+        index, mutant, tests = job
+        source = folder / f"mutant-{index + 1}.py"
+        source.write_text(mutant.source, encoding="utf-8", newline="")
+        limit = time_limit(tests, coverage)
+        ran = run_harness({"mode": "run", "argv": argv, "tests": tests, "target": norm(Path(clone) / mutant.file),
+                           "source": str(source)}, folder, f"mutant-{index + 1}", clone, run_env, limit,
+                          Path(log_root) / "mutants" / f"{index + 1}.log")
+        entry = {**describe(mutant), "tests": len(tests), "limit": round(limit, 3), "seconds": ran["seconds"],
+                 "cached": False}
+        if ran["timed_out"]:
+            entry.update(verdict="killed", reason="timeout")
+        elif ran["exit_code"] == 0:
+            entry.update(verdict="survived")
+        elif ran["outcome"] is None:
+            entry.update(verdict="killed", reason="crashed")
+        else:
+            entry.update(verdict="killed", reason="failed")
+        return index, entry
+
+    if jobs:
+        with ThreadPoolExecutor(max_workers=record["workers"]) as pool:
+            for index, entry in pool.map(run_one, jobs):
+                results[index] = entry
+
+    for entry in results:
+        record[entry["verdict"]] += 1
+        record["cached"] += entry["cached"]
+        if not entry["cached"] and cache_path is not None:
+            cache[entry["key"]] = {key: entry[key] for key in ("verdict", "reason") if key in entry}
+        if entry["verdict"] in ("survived", "uncovered"):
+            items.append({"kind": "mutant", "file": entry["file"], "line": entry["line"],
+                          "operator": entry["operator"], "text": entry["mutated"], "original": entry["original"],
+                          "verdict": entry["verdict"]})
+    record["mutants"] = results
+    if cache_path is not None:
+        write_json(cache_path, cache)
+    return finish()

@@ -1,0 +1,209 @@
+import importlib.abc
+import importlib.machinery
+import json
+import os
+import sys
+import threading
+import time
+import unittest
+
+IMPORT = "<import>"
+
+
+def norm(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+class Collect(unittest.TestProgram):
+    def runTests(self):
+        pass
+
+
+def collect(argv):
+    return Collect(module=None, argv=["python -m unittest", *argv], exit=False).test
+
+
+def flatten(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from flatten(item)
+        else:
+            yield item
+
+
+def load_failed(tests):
+    return any(type(test).__name__ == "_FailedTest" for test in tests)
+
+
+class Recorder:
+    def __init__(self, targets):
+        self.targets = {norm(path) for path in targets}
+        self.known = {}
+        self.current = IMPORT
+        self.hits = {}
+        self.restart = None
+
+    def wanted(self, filename):
+        path = self.known.get(filename)
+        if path is None:
+            full = norm(filename)
+            path = self.known[filename] = full if full in self.targets else ""
+        return path
+
+    def record(self, path, line):
+        self.hits.setdefault(path, {}).setdefault(line, set()).add(self.current)
+
+    def switch(self, test_id):
+        self.current = test_id
+        if self.restart is not None:
+            self.restart()
+
+
+def free_tool_id(monitoring):
+    for tool in (monitoring.COVERAGE_ID, 0, 1, 2, 3, 4, 5):
+        if monitoring.get_tool(tool) is None:
+            return tool
+    raise RuntimeError("no free sys.monitoring tool id")
+
+
+def start_monitoring(recorder):
+    monitoring = sys.monitoring
+    tool = free_tool_id(monitoring)
+    monitoring.use_tool_id(tool, "lightjob")
+
+    def line(code, number):
+        path = recorder.wanted(code.co_filename)
+        if path:
+            recorder.record(path, number)
+        return monitoring.DISABLE
+
+    monitoring.register_callback(tool, monitoring.events.LINE, line)
+    monitoring.set_events(tool, monitoring.events.LINE)
+    recorder.restart = monitoring.restart_events
+
+
+def start_settrace(recorder):
+    def call(frame, event, arg):
+        path = recorder.wanted(frame.f_code.co_filename)
+        if not path:
+            return None
+
+        def local(frame, event, arg):
+            if event == "line":
+                recorder.record(path, frame.f_lineno)
+            return local
+
+        return local
+
+    threading.settrace(call)
+    sys.settrace(call)
+
+
+def pick_tracer(asked):
+    if asked == "auto":
+        return "monitoring" if hasattr(sys, "monitoring") else "settrace"
+    return asked
+
+
+class CoverResult(unittest.TestResult):
+    def __init__(self, recorder):
+        super().__init__()
+        self.buffer = True
+        self.recorder = recorder
+        self.times = {}
+        self.started = 0.0
+
+    def startTest(self, test):
+        self.recorder.switch(test.id())
+        self.started = time.perf_counter()
+        super().startTest(test)
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        self.times[test.id()] = self.times.get(test.id(), 0.0) + time.perf_counter() - self.started
+        self.recorder.switch(IMPORT)
+
+
+def cover(request):
+    tracer = pick_tracer(request.get("tracer", "auto"))
+    recorder = Recorder(request["targets"])
+    if tracer == "monitoring":
+        start_monitoring(recorder)
+    else:
+        start_settrace(recorder)
+    tests = list(flatten(collect(request["argv"])))
+    result = CoverResult(recorder)
+    unittest.TestSuite(tests).run(result)
+    sys.settrace(None)
+    threading.settrace(None)
+    failed = [test.id() for test, _ in result.failures + result.errors + result.unexpectedSuccesses]
+    if load_failed(tests):
+        failed.append("loading the tests failed")
+    hits = {path: {str(line): sorted(ids) for line, ids in sorted(lines.items())}
+            for path, lines in recorder.hits.items()}
+    return {
+        "tracer": tracer,
+        "tests": [{"id": test.id(), "seconds": round(result.times.get(test.id(), 0.0), 6)} for test in tests],
+        "failed": failed,
+        "hits": hits,
+    }
+
+
+class MutantLoader(importlib.machinery.SourceFileLoader):
+    source = ""
+
+    def get_code(self, fullname):
+        return compile(self.source, self.path, "exec", dont_inherit=True)
+
+    def get_source(self, fullname):
+        return self.source
+
+
+class MutantFinder(importlib.abc.MetaPathFinder):
+    def __init__(self, path, source):
+        self.path = norm(path)
+        self.source = source
+
+    def find_spec(self, fullname, path, target=None):
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+        if spec is None or spec.origin is None or norm(spec.origin) != self.path:
+            return None
+        loader = MutantLoader(fullname, spec.origin)
+        loader.source = self.source
+        spec.loader = loader
+        return spec
+
+
+def run(request):
+    with open(request["source"], "r", encoding="utf-8", newline="") as handle:
+        source = handle.read()
+    sys.meta_path.insert(0, MutantFinder(request["target"], source))
+    every = list(flatten(collect(request["argv"])))
+    wanted = set(request["tests"])
+    tests = [test for test in every if test.id() in wanted]
+    missing = sorted(wanted - {test.id() for test in tests})
+    result = unittest.TestResult()
+    result.failfast = True
+    result.buffer = True
+    if not load_failed(every) and not missing:
+        unittest.TestSuite(tests).run(result)
+    failures = [test.id() for test, _ in result.failures + result.errors + result.unexpectedSuccesses]
+    killed = bool(failures) or bool(missing) or load_failed(every)
+    return {"ran": result.testsRun, "failures": failures, "missing": missing, "killed": killed}
+
+
+def main(argv):
+    sys.path[0] = os.getcwd()
+    sys.dont_write_bytecode = True
+    with open(argv[1], "r", encoding="utf-8") as handle:
+        request = json.load(handle)
+    outcome = cover(request) if request["mode"] == "cover" else run(request)
+    with open(request["out"], "w", encoding="utf-8") as handle:
+        json.dump(outcome, handle)
+    if request["mode"] == "cover":
+        return 0
+    return 1 if outcome["killed"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

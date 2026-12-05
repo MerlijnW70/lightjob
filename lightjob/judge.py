@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import mutants
 from .store import LightjobError, sha256_file
 
 DEFAULT_TIMEOUT = 1800
@@ -65,6 +66,7 @@ class GateSpec:
     keep: list = field(default_factory=list)
     siblings: list = field(default_factory=list)
     comments_allowed: bool = False
+    mutants: int = None
 
 
 SIBLING = re.compile(r"(?P<name>[A-Za-z0-9._-]+)=(?P<path>.+)@(?P<commit>[^@\s]+)")
@@ -80,7 +82,7 @@ def parse_spec(text):
         raise LightjobError("the spec has no ```lightjob-gate block; add one with one command per line")
     spec = GateSpec(scope=scope, commands=[])
     for line in gate:
-        option = re.fullmatch(r"(timeout|warm|keep|sibling|comments):\s*(.*)", line)
+        option = re.fullmatch(r"(timeout|warm|keep|sibling|comments|mutants):\s*(.*)", line)
         if option is None:
             spec.commands.append(line)
             continue
@@ -100,6 +102,11 @@ def parse_spec(text):
             if value.lower() != "allowed":
                 raise LightjobError(f"the gate line {line!r} must read comments: allowed")
             spec.comments_allowed = True
+        elif key == "mutants":
+            if re.fullmatch(r"[0-9]+", value) is None or not                     mutants.MIN_MUTANTS <= int(value) <= mutants.MAX_MUTANTS:
+                raise LightjobError(f"the gate line {line!r} must read mutants: <n> with n from "
+                                    f"{mutants.MIN_MUTANTS} to {mutants.MAX_MUTANTS}")
+            spec.mutants = int(value)
         elif key == "keep":
             if not value:
                 raise LightjobError(f"the gate line {line!r} must name a path glob to keep")
@@ -493,7 +500,7 @@ def prepare_siblings(job, gate, clone, reused):
     return records
 
 
-def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root):
+def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root, mutant_cache=None):
     gate = parse_spec(spec_text)
     env = parse_env(spec_text)
     work_root.mkdir(parents=True, exist_ok=True)
@@ -519,6 +526,7 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root):
     scope, commands, timeout = gate.scope, gate.commands, gate.timeout
     hits = []
     comments = []
+    mutant_items = []
     if applied:
         names = git(["diff", "--name-only", "--no-renames", "-z", job["commit"], "HEAD"], cwd=clone).stdout
         paths = [p for p in names.split("\0") if p]
@@ -538,13 +546,19 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root):
         hits = shortcut_hits(diff)
         if not gate.comments_allowed:
             comments = comment_hits(diff)
+        if gate.mutants is not None:
+            checks["mutants"], mutant_items = mutants.mutation_check(clone, diff, gate, env, work, log_root,
+                                                                     mutant_cache)
     else:
         not_run = "not run: the patches did not apply"
         checks["scope"] = {"passed": False, "detail": not_run, "globs": scope}
         checks["gate"] = {"passed": False, "detail": not_run, "timeout": timeout, "commands": []}
+        if gate.mutants is not None:
+            checks["mutants"] = {"passed": False, "detail": not_run, "n": gate.mutants}
 
     items = [{"kind": "shortcut", **hit} for hit in hits]
     items += [{"kind": "comment", **hit} for hit in comments]
+    items += mutant_items
     for line in deviation_lines(notes):
         refs = deviation_refs(line)
         items.append({"kind": "deviation", "file": "notes.md", "text": line, "refs": refs,
