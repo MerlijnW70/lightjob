@@ -45,12 +45,45 @@ Any client that takes a JSON configuration (run it from the repository, or insta
   `git clone --shared` into a fresh directory, checks out the commit, applies the patches with `git am`, and runs
   the scope check, the gate (each command through the shell, with the time limit from a `timeout:` line, default
   1800 s), the shortcut scan of added lines and the `Deviations` section of `notes.md`. Each finding of the last
-  two is an open item with an id.
+  two is an open item with an id. A `Deviations` line that reads `none` or `no deviations`, ignoring case,
+  punctuation and spaces, is no open item.
 - `job_verdict(job, pass, reason, answers)`: `answers` is a list of `{"id", "accept", "why"}`. A pass needs a
   report for the latest delivery, passed apply, scope and gate checks, and every open item answered and accepted.
   A fail needs a reason. One verdict per delivery; it names the delivery sha256.
 - `job_pay(job)`: writes the bounty to `ledger.json` when the latest delivery has a passing verdict for its sha256.
 - `job_status(job?)`: all jobs with state, rounds and bounty, or one job's full history.
+
+## Warm clones, environment and siblings
+
+The spec may carry these options; without them every judge run uses a fresh clone, as above.
+
+````
+```lightjob-env
+CARGO_TARGET_DIR=C:/builds/grit
+EMPTY=
+```
+
+```lightjob-gate
+warm: true
+keep: target/
+sibling: simdr=../simdr@<commit>
+cargo test
+```
+````
+
+- `lightjob-env`: one `NAME=value` per line, added to the environment of every gate command. An empty value is
+  allowed. `job_judge` refuses a malformed line and names it.
+- `warm: true`: the judge keeps one clone per job at `<dir>/jobs/<id>/warm/clone`, made on the first run. Each
+  later run resets it with `git am --abort` (its failure is expected and recorded), `git checkout --force --detach
+  <commit>` and `git clean -fdx -e <keep>...`, then applies the delivery. A failed checkout or clean stops the run.
+- `keep: <glob>`: a path in the clone that survives the clean, such as a build directory. One per line.
+- `sibling: <name>=<path>@<commit>`: clones that repository as `../<name>` next to the clone, checked out at that
+  commit. `<path>` may be relative to the job's repository. A warm clone clones it once and checks the commit out
+  again on each later run.
+
+The report holds `clone` (`mode` warm or fresh, `reused`, `path`, and `reset`: each reset command with its exit
+code), `siblings` (each name with its source, resolved commit and path) and, under the gate check, the names of the
+`lightjob-env` variables.
 
 The shortcut scan flags added lines holding `TODO`, `FIXME`, `XXX`, `todo!(`, `unimplemented!(`, `#[ignore`,
 `@pytest.mark.skip`, `allow(` or `noqa`, and words starting with skip, disabl or bypass on added lines that are
@@ -66,7 +99,9 @@ in a file whose path has a component containing `test`, or that mention `test` t
 <dir>/jobs/<id>/deliveries/<n>/delivery.sha256
 <dir>/jobs/<id>/reports/<n>.json
 <dir>/jobs/<id>/logs/<n>/gate-<k>.log
-<dir>/jobs/<id>/work/<n>-*/clone               the judge's clone
+<dir>/jobs/<id>/work/<n>-*/clone               the judge's fresh clone (and its siblings next to it)
+<dir>/jobs/<id>/work/<n>-*/patches             the delivery's patches as the judge applies them
+<dir>/jobs/<id>/warm/clone                     the warm clone of a warm: true job (and its siblings next to it)
 ```
 
 JSON files are written to a temporary file and renamed into place.

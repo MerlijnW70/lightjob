@@ -169,7 +169,7 @@ class Lightjob:
             )
         job_dir = self.store.job_dir(job["id"])
         result = judge.judge_delivery(job, delivery, committed.decode("utf-8", errors="replace"),
-                                      job_dir / "work", job_dir / "logs" / str(n))
+                                      job_dir / "work", job_dir / "logs" / str(n), job_dir / "warm")
         report = {
             "job": job["id"],
             "delivery": n,

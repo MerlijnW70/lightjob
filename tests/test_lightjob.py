@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from lightjob.jobs import Lightjob
-from lightjob.judge import deviation_lines, glob_regex, outside_scope, shortcut_hits
+from lightjob.judge import deviation_lines, glob_regex, outside_scope, parse_env, parse_spec, shortcut_hits
 from lightjob.store import LightjobError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +27,7 @@ GATE_ANSWER = (
 FENCE = "```"
 
 
-def make_spec(gate_lines):
+def make_spec(gate_lines, extra=()):
     return "\n".join([
         "# Answer job",
         "",
@@ -41,6 +41,7 @@ def make_spec(gate_lines):
         *gate_lines,
         FENCE,
         "",
+        *extra,
     ])
 
 
@@ -64,7 +65,7 @@ class JobCase(unittest.TestCase):
         self.repo.mkdir()
         git(["init", "--quiet"], self.repo)
         (self.repo / "docs").mkdir()
-        (self.repo / "docs" / "spec.md").write_text(make_spec(self.gate_lines), encoding="utf-8")
+        (self.repo / "docs" / "spec.md").write_text(self.spec_text(), encoding="utf-8")
         (self.repo / "src").mkdir()
         (self.repo / "src" / "app.py").write_text("def answer():\n    return 0\n", encoding="utf-8")
         (self.repo / "README.md").write_text("origin\n", encoding="utf-8")
@@ -77,6 +78,9 @@ class JobCase(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def spec_text(self):
+        return make_spec(self.gate_lines)
 
     def delivery(self, files, notes="# Notes\n\nBuilt answer().\n", extra_commit=None):
         """Clone the repo as a worker, commit files, and write a delivery directory."""
@@ -254,6 +258,144 @@ class TimeoutTests(JobCase):
         self.assertFalse(report["checks"]["gate"]["passed"])
 
 
+class WarmTests(JobCase):
+    gate_lines = ["warm: true", "keep: target/", GATE_ANSWER]
+
+    def test_second_run_reuses_the_clone_and_keeps_only_kept_paths(self):
+        self.app.deliver(self.job, self.delivery(self.good_files()))
+        first = self.app.judge(self.job)
+        self.assertTrue(first["passed"], first["checks"])
+        self.assertEqual(first["clone"]["mode"], "warm")
+        self.assertFalse(first["clone"]["reused"])
+        self.assertEqual(first["clone"]["reset"], [])
+        clone = Path(first["clone"]["path"])
+        self.assertEqual(clone, self.base / "state" / "jobs" / self.job / "warm" / "clone")
+        (clone / "target").mkdir()
+        (clone / "target" / "build.bin").write_text("built\n", encoding="utf-8")
+        (clone / "stray.txt").write_text("left over\n", encoding="utf-8")
+
+        self.app.deliver(self.job, self.delivery(self.good_files()))
+        second = self.app.judge(self.job)
+        self.assertTrue(second["passed"], second["checks"])
+        self.assertEqual(second["clone"]["mode"], "warm")
+        self.assertTrue(second["clone"]["reused"])
+        self.assertEqual(Path(second["clone"]["path"]), clone)
+        commands = [step["command"] for step in second["clone"]["reset"]]
+        self.assertEqual(commands, [
+            "git am --abort",
+            f"git checkout --quiet --force --detach {self.commit}",
+            "git clean -fdx --quiet -e target/",
+        ])
+        self.assertNotEqual(second["clone"]["reset"][0]["exit_code"], 0)
+        self.assertEqual([step["exit_code"] for step in second["clone"]["reset"][1:]], [0, 0])
+        self.assertTrue((clone / "target" / "build.bin").is_file())
+        self.assertFalse((clone / "stray.txt").exists())
+        self.assertEqual(second["checks"]["scope"]["paths"], ["src/app.py"])
+
+    def test_good_delivery_applies_after_a_failed_patch_in_the_same_clone(self):
+        broken = self.delivery({"src/app.py": "def answer():\n    return 7\n"},
+                               extra_commit={"src/app.py": "def answer():\n    return 42\n"})
+        self.app.deliver(self.job, broken)
+        first = self.app.judge(self.job)
+        self.assertFalse(first["checks"]["apply"]["passed"])
+        self.app.verdict(self.job, False, "the patch does not apply", [])
+
+        self.app.deliver(self.job, self.delivery(self.good_files()))
+        second = self.app.judge(self.job)
+        self.assertTrue(second["clone"]["reused"])
+        self.assertTrue(second["checks"]["apply"]["passed"], second["checks"]["apply"])
+        self.assertTrue(second["passed"], second["checks"])
+        self.assertEqual(second["checks"]["scope"]["paths"], ["src/app.py"])
+
+
+class FreshTests(JobCase):
+    def test_without_warm_every_run_uses_a_fresh_clone(self):
+        self.app.deliver(self.job, self.delivery(self.good_files()))
+        first = self.app.judge(self.job)
+        self.app.deliver(self.job, self.delivery(self.good_files()))
+        second = self.app.judge(self.job)
+        for report in (first, second):
+            self.assertEqual(report["clone"]["mode"], "fresh")
+            self.assertFalse(report["clone"]["reused"])
+            self.assertEqual(report["clone"]["reset"], [])
+        self.assertNotEqual(first["clone"]["path"], second["clone"]["path"])
+        self.assertFalse((self.base / "state" / "jobs" / self.job / "warm").exists())
+
+
+class EnvTests(JobCase):
+    gate_lines = [
+        "python -c \"import os, sys; sys.exit(0 if os.environ.get('LJ_FLAG') == 'on=1' else 1)\"",
+    ]
+
+    def spec_text(self):
+        return make_spec(self.gate_lines, [FENCE + "lightjob-env", "LJ_FLAG=on=1", "LJ_EMPTY=", FENCE, ""])
+
+    def test_env_variable_is_seen_by_a_gate_command(self):
+        self.app.deliver(self.job, self.delivery(self.good_files()))
+        report = self.app.judge(self.job)
+        self.assertTrue(report["checks"]["gate"]["passed"], report["checks"]["gate"])
+        self.assertEqual(report["checks"]["gate"]["env"], ["LJ_EMPTY", "LJ_FLAG"])
+
+
+class MalformedEnvTests(JobCase):
+    def spec_text(self):
+        return make_spec(self.gate_lines, [FENCE + "lightjob-env", "GOOD=1", "not a pair", FENCE, ""])
+
+    def test_malformed_env_line_is_refused(self):
+        self.app.deliver(self.job, self.delivery(self.good_files()))
+        with self.assertRaisesRegex(LightjobError, "lightjob-env line 'not a pair' is malformed"):
+            self.app.judge(self.job)
+        self.assertEqual(self.app.status(self.job)["state"], "delivered")
+
+
+class SiblingTests(JobCase):
+    def spec_text(self):
+        self.sibling = self.base / "simdr"
+        self.sibling.mkdir()
+        git(["init", "--quiet"], self.sibling)
+        (self.sibling / "version.txt").write_text("one\n", encoding="utf-8")
+        git(["add", "-A"], self.sibling)
+        git(["commit", "--quiet", "-m", "one"], self.sibling)
+        self.sibling_commit = git(["rev-parse", "HEAD"], self.sibling)
+        (self.sibling / "version.txt").write_text("two\n", encoding="utf-8")
+        git(["commit", "--quiet", "-am", "two"], self.sibling)
+        check = ("python -c \"import sys; "
+                 "sys.exit(0 if open('../simdr/version.txt').read().strip() == 'one' else 1)\"")
+        lines = ["warm: true", f"sibling: simdr={self.sibling.as_posix()}@{self.sibling_commit[:10]}",
+                 GATE_ANSWER, check]
+        return make_spec(lines)
+
+    def test_sibling_is_cloned_next_to_the_clone_at_its_commit(self):
+        self.app.deliver(self.job, self.delivery(self.good_files()))
+        first = self.app.judge(self.job)
+        self.assertTrue(first["passed"], first["checks"])
+        self.assertEqual(len(first["siblings"]), 1)
+        record = first["siblings"][0]
+        self.assertEqual(record["name"], "simdr")
+        self.assertEqual(record["commit"], self.sibling_commit)
+        self.assertTrue(record["cloned"])
+        clone = Path(first["clone"]["path"])
+        self.assertEqual(Path(record["path"]), clone.parent / "simdr")
+        self.assertEqual(git(["rev-parse", "HEAD"], clone.parent / "simdr"), self.sibling_commit)
+
+        self.app.deliver(self.job, self.delivery(self.good_files()))
+        second = self.app.judge(self.job)
+        self.assertTrue(second["passed"], second["checks"])
+        self.assertFalse(second["siblings"][0]["cloned"])
+        self.assertEqual(second["siblings"][0]["commit"], self.sibling_commit)
+
+
+class NoDeviationTests(JobCase):
+    def test_none_gives_no_item_while_a_real_deviation_does(self):
+        notes = "# Notes\n\n## Deviations\n\nNone.\n"
+        self.app.deliver(self.job, self.delivery(self.good_files(), notes=notes))
+        self.assertEqual(self.app.judge(self.job)["open_items"], [])
+        notes = "# Notes\n\n## Deviations\n\nChanged X.\n"
+        self.app.deliver(self.job, self.delivery(self.good_files(), notes=notes))
+        items = self.app.judge(self.job)["open_items"]
+        self.assertEqual([(i["kind"], i["text"]) for i in items], [("deviation", "Changed X.")])
+
+
 class UnitTests(unittest.TestCase):
     def test_globs(self):
         self.assertTrue(glob_regex("lightjob/**").match("lightjob/a/b.py"))
@@ -275,6 +417,30 @@ class UnitTests(unittest.TestCase):
         ])
         hits = shortcut_hits(diff)
         self.assertEqual([(h["file"], h["line"]) for h in hits], [("tests/test_a.py", 1)])
+
+    def test_none_lines_are_no_deviation(self):
+        notes = "## Deviations\n- None.\nNO DEVIATIONS\n* no-deviations!\nnone of X\nChanged X.\n"
+        self.assertEqual(deviation_lines(notes), ["none of X", "Changed X."])
+
+    def test_gate_options_and_env_block(self):
+        spec = parse_spec(make_spec(["warm: true", "keep: target/", "keep: .cache/",
+                                     "sibling: simdr=../simdr@abc123", "timeout: 5", "cargo test"]))
+        self.assertTrue(spec.warm)
+        self.assertEqual(spec.keep, ["target/", ".cache/"])
+        self.assertEqual(spec.siblings, [{"name": "simdr", "path": "../simdr", "commit": "abc123"}])
+        self.assertEqual(spec.timeout, 5)
+        self.assertEqual(spec.commands, ["cargo test"])
+        self.assertFalse(parse_spec(make_spec(["cargo test"])).warm)
+        with self.assertRaisesRegex(LightjobError, "sibling: <name>=<path>@<commit>"):
+            parse_spec(make_spec(["sibling: simdr", "cargo test"]))
+        with self.assertRaisesRegex(LightjobError, "warm: true or warm: false"):
+            parse_spec(make_spec(["warm: yes", "cargo test"]))
+        env = parse_env(make_spec(["x"], [FENCE + "lightjob-env", "CARGO_TARGET_DIR=C:/builds/grit", "E=",
+                                          FENCE]))
+        self.assertEqual(env, {"CARGO_TARGET_DIR": "C:/builds/grit", "E": ""})
+        self.assertEqual(parse_env(make_spec(["x"])), {})
+        with self.assertRaisesRegex(LightjobError, "'1BAD=x'"):
+            parse_env(make_spec(["x"], [FENCE + "lightjob-env", "1BAD=x", FENCE]))
 
     def test_deviation_lines_stop_at_next_heading(self):
         self.assertEqual(deviation_lines("## Deviations\nA\n\n## Next\nB\n"), ["A"])

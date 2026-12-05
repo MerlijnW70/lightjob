@@ -1,4 +1,4 @@
-"""The strict judge: apply the patches to a fresh clone, check scope, run the gate, scan for shortcuts."""
+"""The strict judge: apply the patches to a fresh or warm clone, check scope, run the gate, scan for shortcuts."""
 
 import os
 import re
@@ -7,6 +7,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .store import LightjobError, sha256_file
@@ -52,30 +53,79 @@ def fenced_block(text, name):
     return [line.strip() for line in match.group(1).split("\n") if line.strip()]
 
 
+@dataclass
+class GateSpec:
+    """What the spec says about judging: scope, gate commands and the options of the gate block."""
+
+    scope: list
+    commands: list
+    timeout: float = DEFAULT_TIMEOUT
+    warm: bool = False
+    keep: list = field(default_factory=list)
+    siblings: list = field(default_factory=list)
+
+
+SIBLING = re.compile(r"(?P<name>[A-Za-z0-9._-]+)=(?P<path>.+)@(?P<commit>[^@\s]+)")
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
 def parse_spec(text):
-    """Return (scope globs, gate commands, timeout seconds) from the spec text."""
+    """Return the GateSpec of the spec text: its scope globs, gate commands and gate options."""
     scope = fenced_block(text, "lightjob-scope")
     gate = fenced_block(text, "lightjob-gate")
     if not scope:
         raise LightjobError("the spec has no non-empty ```lightjob-scope block; add one with one glob per line")
     if gate is None:
         raise LightjobError("the spec has no ```lightjob-gate block; add one with one command per line")
-    timeout = DEFAULT_TIMEOUT
-    commands = []
+    spec = GateSpec(scope=scope, commands=[])
     for line in gate:
-        found = re.fullmatch(r"timeout:\s*(\S+)", line)
-        if found is None:
-            commands.append(line)
+        option = re.fullmatch(r"(timeout|warm|keep|sibling):\s*(.*)", line)
+        if option is None:
+            spec.commands.append(line)
             continue
-        try:
-            timeout = float(found.group(1))
-        except ValueError:
-            timeout = 0
-        if not timeout > 0:
-            raise LightjobError(f"the gate line {line!r} must give a positive number of seconds")
-    if not commands:
+        key, value = option.group(1), option.group(2).strip()
+        if key == "timeout":
+            try:
+                spec.timeout = float(value)
+            except ValueError:
+                spec.timeout = 0
+            if not spec.timeout > 0:
+                raise LightjobError(f"the gate line {line!r} must give a positive number of seconds")
+        elif key == "warm":
+            if value.lower() not in ("true", "false"):
+                raise LightjobError(f"the gate line {line!r} must read warm: true or warm: false")
+            spec.warm = value.lower() == "true"
+        elif key == "keep":
+            if not value:
+                raise LightjobError(f"the gate line {line!r} must name a path glob to keep")
+            spec.keep.append(value)
+        else:
+            found = SIBLING.fullmatch(value)
+            if found is None or found.group("name") in (".", ".."):
+                raise LightjobError(f"the gate line {line!r} must read sibling: <name>=<path>@<commit>")
+            spec.siblings.append({"name": found.group("name"), "path": found.group("path").strip(),
+                                  "commit": found.group("commit")})
+    if not spec.commands:
         raise LightjobError("the ```lightjob-gate block holds no command; add at least one")
-    return scope, commands, timeout
+    names = [s["name"] for s in spec.siblings]
+    if len(set(names)) != len(names):
+        raise LightjobError(f"the gate block names a sibling twice: {', '.join(names)}")
+    return spec
+
+
+def parse_env(text):
+    """Return the variables of the optional ```lightjob-env block, one NAME=value per line."""
+    lines = fenced_block(text, "lightjob-env")
+    env = {}
+    for line in lines or []:
+        name, sep, value = line.partition("=")
+        if not sep or ENV_NAME.fullmatch(name) is None:
+            raise LightjobError(
+                f"the ```lightjob-env line {line!r} is malformed; write NAME=value with a name of letters, "
+                "digits and underscores that does not start with a digit"
+            )
+        env[name] = value
+    return env
 
 
 def glob_regex(pattern):
@@ -141,8 +191,14 @@ def shortcut_hits(diff):
     return hits
 
 
+NO_DEVIATION = ("none", "nodeviations")
+
+
 def deviation_lines(notes):
-    """Every non-empty line under a heading named Deviations, up to the next heading."""
+    """Every non-empty line under a heading named Deviations, up to the next heading.
+
+    A line that reads none or no deviations, ignoring case, punctuation and spaces, is left out.
+    """
     lines = []
     inside = False
     for line in notes.replace("\r\n", "\n").split("\n"):
@@ -150,7 +206,8 @@ def deviation_lines(notes):
         if heading:
             inside = heading.group(1).strip().lower() == "deviations"
         elif inside and line.strip():
-            lines.append(line.strip())
+            if re.sub(r"[\W_]+", "", line.lower()) not in NO_DEVIATION:
+                lines.append(line.strip())
     return lines
 
 
@@ -165,9 +222,9 @@ def kill_tree(proc):
         os.killpg(proc.pid, signal.SIGKILL)
 
 
-def run_gate_command(command, cwd, timeout, log_path):
-    """Run one gate command through the shell; its whole output goes to log_path."""
-    options = {}
+def run_gate_command(command, cwd, timeout, log_path, env=None):
+    """Run one gate command through the shell, with env added to its environment; output goes to log_path."""
+    options = {"env": {**os.environ, **(env or {})}}
     if os.name == "nt":
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
@@ -224,16 +281,105 @@ def unpack_delivery(tar_path, dest):
     return patches, notes
 
 
-def judge_delivery(job, delivery, spec_text, work_root, log_root):
-    """Judge one delivery in a fresh clone and return the report (without open item ids)."""
+def git_step(args, cwd):
+    """Run one git command for the clone's reset and return its command line and exit code."""
+    proc = git(args, cwd=cwd, check=False)
+    step = {"command": "git " + " ".join(args), "exit_code": proc.returncode}
+    if proc.returncode != 0:
+        step["output"] = (proc.stdout + proc.stderr).strip()
+    return step
+
+
+def is_clone(path):
+    """True when path is the top of a git working tree."""
+    if not (path / ".git").exists():
+        return False
+    top = git(["rev-parse", "--show-toplevel"], cwd=path, check=False)
+    return top.returncode == 0 and Path(top.stdout.strip()).resolve() == path.resolve()
+
+
+def fresh_clone(repo, commit, clone):
+    git(["clone", "--quiet", "--shared", "--no-checkout", repo, str(clone)], cwd=clone.parent)
+    git(["checkout", "--quiet", "--detach", commit], cwd=clone)
+
+
+def reset_warm_clone(clone, commit, keep):
+    """Bring a reused clone back to the pinned commit; only paths matching keep survive the clean."""
+    steps = [git_step(["am", "--abort"], clone)]
+    steps.append(git_step(["checkout", "--quiet", "--force", "--detach", commit], clone))
+    clean = ["clean", "-fdx", "--quiet"]
+    for pattern in keep:
+        clean += ["-e", pattern]
+    steps.append(git_step(clean, clone))
+    failed = [s for s in steps[1:] if s["exit_code"] != 0]
+    if failed:
+        raise LightjobError(
+            f"cannot reset the warm clone {clone}: {failed[0]['command']} exited {failed[0]['exit_code']}: "
+            f"{failed[0].get('output', '')}; remove {clone} and judge a new delivery"
+        )
+    return steps
+
+
+def prepare_clone(job, gate, work, warm_root):
+    """Return (clone path, clone record): a reused warm clone, a new warm clone or a fresh one."""
+    if not gate.warm:
+        clone = work / "clone"
+        fresh_clone(job["repo"], job["commit"], clone)
+        return clone, {"mode": "fresh", "reused": False, "path": str(clone), "reset": []}
+    clone = warm_root / "clone"
+    if is_clone(clone):
+        reset = reset_warm_clone(clone, job["commit"], gate.keep)
+        return clone, {"mode": "warm", "reused": True, "path": str(clone), "reset": reset, "keep": gate.keep}
+    if clone.exists():
+        raise LightjobError(f"{clone} exists but is not a git clone; remove it so the judge can make the warm clone")
+    warm_root.mkdir(parents=True, exist_ok=True)
+    fresh_clone(job["repo"], job["commit"], clone)
+    return clone, {"mode": "warm", "reused": False, "path": str(clone), "reset": [], "keep": gate.keep}
+
+
+def prepare_siblings(job, gate, clone, reused):
+    """Clone each sibling repository next to the clone at its commit; a warm clone keeps its siblings."""
+    records = []
+    for sibling in gate.siblings:
+        source = Path(sibling["path"])
+        if not source.is_absolute():
+            source = Path(job["repo"]) / source
+        source = source.resolve()
+        if not source.is_dir():
+            raise LightjobError(f"sibling {sibling['name']}: {source} is not a directory")
+        resolved = git(["rev-parse", "--verify", "--quiet", sibling["commit"] + "^{commit}"],
+                       cwd=source, check=False)
+        if resolved.returncode != 0:
+            raise LightjobError(f"sibling {sibling['name']}: commit {sibling['commit']!r} does not exist in {source}")
+        sha = resolved.stdout.strip()
+        dest = clone.parent / sibling["name"]
+        if reused and is_clone(dest):
+            step = git_step(["checkout", "--quiet", "--force", "--detach", sha], dest)
+            if step["exit_code"] != 0:
+                raise LightjobError(f"sibling {sibling['name']}: cannot check out {sha} in {dest}: {step['output']}")
+            cloned = False
+        else:
+            if dest.exists():
+                raise LightjobError(f"sibling {sibling['name']}: {dest} exists but is not a git clone; remove it")
+            fresh_clone(str(source), sha, dest)
+            cloned = True
+        head = git(["rev-parse", "HEAD"], cwd=dest).stdout.strip()
+        records.append({"name": sibling["name"], "source": str(source), "commit": head,
+                        "path": str(dest), "cloned": cloned})
+    return records
+
+
+def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root):
+    """Judge one delivery in a fresh or warm clone and return the report (without open item ids)."""
+    gate = parse_spec(spec_text)
+    env = parse_env(spec_text)
     work_root.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"{delivery['n']}-", dir=work_root))
     patch_dir = work / "patches"
     patch_dir.mkdir()
     patches, notes = unpack_delivery(delivery["tar"], patch_dir)
-    clone = work / "clone"
-    git(["clone", "--quiet", "--shared", "--no-checkout", job["repo"], str(clone)], cwd=work)
-    git(["checkout", "--quiet", "--detach", job["commit"]], cwd=clone)
+    clone, clone_record = prepare_clone(job, gate, work, warm_root)
+    siblings = prepare_siblings(job, gate, clone, clone_record["reused"])
 
     checks = {}
     if not patches:
@@ -247,7 +393,7 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root):
             git(["am", "--abort"], cwd=clone, check=False)
     checks["apply"] = {"passed": applied, "detail": detail, "clone": str(clone)}
 
-    scope, commands, timeout = parse_spec(spec_text)
+    scope, commands, timeout = gate.scope, gate.commands, gate.timeout
     hits = []
     if applied:
         names = git(["diff", "--name-only", "--no-renames", "-z", job["commit"], "HEAD"], cwd=clone).stdout
@@ -255,11 +401,11 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root):
         outside = outside_scope(paths, scope)
         checks["scope"] = {"passed": not outside, "globs": scope, "paths": paths, "outside": outside}
         results = [
-            run_gate_command(cmd, clone, timeout, log_root / f"gate-{i + 1}.log")
+            run_gate_command(cmd, clone, timeout, log_root / f"gate-{i + 1}.log", env)
             for i, cmd in enumerate(commands)
         ]
         passed = all(r["exit_code"] == 0 for r in results)
-        checks["gate"] = {"passed": passed, "timeout": timeout, "commands": results}
+        checks["gate"] = {"passed": passed, "timeout": timeout, "env": sorted(env), "commands": results}
         diff = git(
             ["diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames",
              "--src-prefix=a/", "--dst-prefix=b/", job["commit"], "HEAD"],
@@ -275,4 +421,5 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root):
     items += [{"kind": "deviation", "file": "notes.md", "text": line} for line in deviation_lines(notes)]
     for index, item in enumerate(items, start=1):
         item["id"] = f"item-{index}"
-    return {"checks": checks, "open_items": items, "work": str(work)}
+    return {"checks": checks, "open_items": items, "work": str(work), "clone": clone_record,
+            "siblings": siblings}
