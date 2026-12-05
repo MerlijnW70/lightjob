@@ -2,6 +2,7 @@ import argparse
 import json
 import sys
 import traceback
+from pathlib import Path
 
 from . import __version__
 from .jobs import Lightjob
@@ -103,6 +104,50 @@ TOOLS = [
 ]
 
 TOOL_NAMES = {tool["name"]: tool for tool in TOOLS}
+TAIL_LINES = 20
+TEXT_LIMIT = 120
+
+
+def dumps(value):
+    return json.dumps(value, separators=(",", ":"))
+
+
+def compact(value):
+    if isinstance(value, dict):
+        pairs = [(key, compact(item)) for key, item in value.items()]
+        return {key: item for key, item in pairs if item != [] and item != {}}
+    if isinstance(value, list):
+        return [compact(item) for item in value]
+    return value
+
+
+def brief_answer(brief):
+    rounds = [r for r in brief["rounds"] if r["verdict"] is not None]
+    return compact({**brief, "rounds": rounds})
+
+
+def log_tail(path):
+    lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(lines[-TAIL_LINES:])
+
+
+def failed_detail(name, check):
+    if name == "gate" and check["commands"]:
+        return [[n, log_tail(c["log"])] for n, c in enumerate(check["commands"], start=1) if c["exit_code"] != 0]
+    if name == "scope" and "outside" in check:
+        return check["outside"]
+    return check["detail"]
+
+
+def judge_answer(report):
+    checks = {}
+    for name, check in report["checks"].items():
+        checks[name] = {"passed": check["passed"]}
+        if not check["passed"]:
+            checks[name]["failed"] = failed_detail(name, check)
+    gate = [[c["exit_code"], c["seconds"]] for c in report["checks"]["gate"]["commands"]]
+    items = [[i["id"], i["kind"], i["file"], i.get("line"), i["text"][:TEXT_LIMIT]] for i in report["open_items"]]
+    return {"passed": report["passed"], "checks": checks, "gate": gate, "open_items": items, "report": report["path"]}
 
 
 def call_tool(app, name, args):
@@ -111,13 +156,13 @@ def call_tool(app, name, args):
     if name == "job_deliver":
         return app.deliver(args.get("job"), args.get("dir"))
     if name == "job_judge":
-        return app.judge(args.get("job"))
+        return judge_answer(app.judge(args.get("job")))
     if name == "job_verdict":
         return app.verdict(args.get("job"), args.get("pass"), args.get("reason"), args.get("answers"))
     if name == "job_pay":
         return app.pay(args.get("job"))
     if name == "job_brief":
-        return app.brief(args.get("job"))
+        return brief_answer(app.brief(args.get("job")))
     return app.status(args.get("job"))
 
 
@@ -141,7 +186,7 @@ def tool_result(app, params):
         value = call_tool(app, name, args)
     except LightjobError as exc:
         return error_content(str(exc))
-    return {"content": [{"type": "text", "text": json.dumps(value, indent=2)}], "isError": False}
+    return {"content": [{"type": "text", "text": dumps(value)}], "isError": False}
 
 
 def error_content(message):
@@ -188,7 +233,7 @@ def serve(app, stdin, stdout):
         else:
             response = handle(app, message)
         if response is not None:
-            stdout.write((json.dumps(response) + "\n").encode("utf-8"))
+            stdout.write((dumps(response) + "\n").encode("utf-8"))
             stdout.flush()
 
 
