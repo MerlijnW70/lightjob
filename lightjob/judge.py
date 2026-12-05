@@ -23,6 +23,13 @@ SHORTCUT_MARKERS = (
     "allow(",
     "noqa",
 )
+PYTHON_SUFFIXES = (".py",)
+C_STYLE_SUFFIXES = (".rs", ".js", ".ts", ".c", ".h", ".cpp", ".go", ".java")
+PYTHON_COMMENT_PREFIXES = ("#",)
+C_STYLE_COMMENT_PREFIXES = ("//", "///", "//!", "/*", "*")
+DOCSTRING_OPEN = re.compile(r"[rRuU]?(\"\"\"|''')")
+HEADER_START = re.compile(r"(async\s+def|def|class)\s")
+DIFF_CONTEXT = "--unified=1000000"
 WORDING = re.compile(r"\b(skip\w*|disabl\w*|bypass\w*)", re.IGNORECASE)
 JUDGE_IDENTITY = ["-c", "user.name=lightjob judge", "-c", "user.email=judge@lightjob.invalid"]
 
@@ -57,6 +64,7 @@ class GateSpec:
     warm: bool = False
     keep: list = field(default_factory=list)
     siblings: list = field(default_factory=list)
+    comments_allowed: bool = False
 
 
 SIBLING = re.compile(r"(?P<name>[A-Za-z0-9._-]+)=(?P<path>.+)@(?P<commit>[^@\s]+)")
@@ -72,7 +80,7 @@ def parse_spec(text):
         raise LightjobError("the spec has no ```lightjob-gate block; add one with one command per line")
     spec = GateSpec(scope=scope, commands=[])
     for line in gate:
-        option = re.fullmatch(r"(timeout|warm|keep|sibling):\s*(.*)", line)
+        option = re.fullmatch(r"(timeout|warm|keep|sibling|comments):\s*(.*)", line)
         if option is None:
             spec.commands.append(line)
             continue
@@ -88,6 +96,10 @@ def parse_spec(text):
             if value.lower() not in ("true", "false"):
                 raise LightjobError(f"the gate line {line!r} must read warm: true or warm: false")
             spec.warm = value.lower() == "true"
+        elif key == "comments":
+            if value.lower() != "allowed":
+                raise LightjobError(f"the gate line {line!r} must read comments: allowed")
+            spec.comments_allowed = True
         elif key == "keep":
             if not value:
                 raise LightjobError(f"the gate line {line!r} must name a path glob to keep")
@@ -147,7 +159,7 @@ def outside_scope(paths, globs):
     return [p for p in paths if not any(r.match(p) for r in regexes)]
 
 
-def added_lines(diff):
+def new_lines(diff):
     path = None
     line_no = 0
     for line in diff.split("\n"):
@@ -157,11 +169,21 @@ def added_lines(diff):
         elif line.startswith("@@"):
             found = re.match(r"@@ -\S+ \+(\d+)", line)
             line_no = int(found.group(1)) if found else 0
+            if path is not None:
+                yield path, line_no, None, False
         elif line.startswith("+") and path is not None:
-            yield path, line_no, line[1:]
+            yield path, line_no, line[1:], True
             line_no += 1
         elif line.startswith(" "):
+            if path is not None:
+                yield path, line_no, line[1:], False
             line_no += 1
+
+
+def added_lines(diff):
+    for path, line_no, text, added in new_lines(diff):
+        if added:
+            yield path, line_no, text
 
 
 def is_test_path(path):
@@ -177,6 +199,59 @@ def shortcut_hits(diff):
             markers += [w for w in dict.fromkeys(m.group(0) for m in WORDING.finditer(text))]
         if markers:
             hits.append({"file": path, "line": line_no, "text": text.strip(), "markers": markers})
+    return hits
+
+
+def comment_prefixes(path):
+    if path.endswith(PYTHON_SUFFIXES):
+        return PYTHON_COMMENT_PREFIXES
+    if path.endswith(C_STYLE_SUFFIXES):
+        return C_STYLE_COMMENT_PREFIXES
+    return ()
+
+
+class DocstringTracker:
+    def __init__(self, line_no):
+        self.module_start = line_no == 1
+        self.header_depth = None
+        self.after_header = False
+
+    def opens_docstring(self, text):
+        stripped = text.strip()
+        if not stripped or stripped.startswith("#"):
+            return False
+        expected = self.module_start or self.after_header
+        self.module_start = False
+        self.after_header = False
+        if self.header_depth is None and HEADER_START.match(stripped):
+            self.header_depth = 0
+        if self.header_depth is None:
+            return expected and DOCSTRING_OPEN.match(stripped) is not None
+        code = stripped.split("#", 1)[0].rstrip()
+        self.header_depth += code.count("(") + code.count("[") - code.count(")") - code.count("]")
+        if self.header_depth <= 0:
+            self.after_header = code.endswith(":")
+            self.header_depth = None
+        return False
+
+
+def comment_hits(diff):
+    hits = []
+    tracker = DocstringTracker(1)
+    for path, line_no, text, added in new_lines(diff):
+        if text is None:
+            tracker = DocstringTracker(line_no)
+            continue
+        prefixes = comment_prefixes(path)
+        if not prefixes:
+            continue
+        docstring = path.endswith(PYTHON_SUFFIXES) and tracker.opens_docstring(text)
+        if not added:
+            continue
+        if text.lstrip().startswith(prefixes):
+            hits.append({"file": path, "line": line_no, "text": text.strip(), "markers": ["comment"]})
+        elif docstring:
+            hits.append({"file": path, "line": line_no, "text": text.strip(), "markers": ["docstring"]})
     return hits
 
 
@@ -372,6 +447,7 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root):
 
     scope, commands, timeout = gate.scope, gate.commands, gate.timeout
     hits = []
+    comments = []
     if applied:
         names = git(["diff", "--name-only", "--no-renames", "-z", job["commit"], "HEAD"], cwd=clone).stdout
         paths = [p for p in names.split("\0") if p]
@@ -384,17 +460,20 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root):
         passed = all(r["exit_code"] == 0 for r in results)
         checks["gate"] = {"passed": passed, "timeout": timeout, "env": sorted(env), "commands": results}
         diff = git(
-            ["diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames",
+            ["diff", DIFF_CONTEXT, "--no-color", "--no-ext-diff", "--no-renames",
              "--src-prefix=a/", "--dst-prefix=b/", job["commit"], "HEAD"],
             cwd=clone,
         ).stdout
         hits = shortcut_hits(diff)
+        if not gate.comments_allowed:
+            comments = comment_hits(diff)
     else:
         not_run = "not run: the patches did not apply"
         checks["scope"] = {"passed": False, "detail": not_run, "globs": scope}
         checks["gate"] = {"passed": False, "detail": not_run, "timeout": timeout, "commands": []}
 
     items = [{"kind": "shortcut", **hit} for hit in hits]
+    items += [{"kind": "comment", **hit} for hit in comments]
     items += [{"kind": "deviation", "file": "notes.md", "text": line} for line in deviation_lines(notes)]
     for index, item in enumerate(items, start=1):
         item["id"] = f"item-{index}"

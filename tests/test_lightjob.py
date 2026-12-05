@@ -1,3 +1,5 @@
+import ast
+import io
 import json
 import os
 import subprocess
@@ -5,11 +7,13 @@ import sys
 import tarfile
 import tempfile
 import time
+import tokenize
 import unittest
 from pathlib import Path
 
 from lightjob.jobs import Lightjob
-from lightjob.judge import deviation_lines, glob_regex, outside_scope, parse_env, parse_spec, shortcut_hits
+from lightjob.judge import (comment_hits, deviation_lines, glob_regex, outside_scope, parse_env, parse_spec,
+                            shortcut_hits)
 from lightjob.store import LightjobError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -173,16 +177,17 @@ class LoopTests(JobCase):
         self.app.deliver(self.job, self.delivery(files))
         report = self.app.judge(self.job)
         self.assertTrue(report["passed"])
-        items = {(i["file"], i["line"]): i for i in report["open_items"]}
-        self.assertEqual(sorted(items), [("src/app.py", 2), ("src/lib.rs", 1)])
-        self.assertIn("TODO", items[("src/app.py", 2)]["markers"])
-        self.assertEqual(items[("src/lib.rs", 1)]["text"], "#[ignore]")
+        items = {(i["kind"], i["file"], i["line"]): i for i in report["open_items"]}
+        self.assertEqual(sorted(items), [("comment", "src/app.py", 2), ("shortcut", "src/app.py", 2),
+                                         ("shortcut", "src/lib.rs", 1)])
+        self.assertIn("TODO", items[("shortcut", "src/app.py", 2)]["markers"])
+        self.assertEqual(items[("shortcut", "src/lib.rs", 1)]["text"], "#[ignore]")
         ids = [i["id"] for i in report["open_items"]]
+        ignored = items[("shortcut", "src/lib.rs", 1)]["id"]
 
         with self.assertRaisesRegex(LightjobError, "without an answer"):
             self.app.verdict(self.job, True, "", [{"id": ids[0], "accept": True, "why": "harmless"}])
-        rejected = [{"id": ids[0], "accept": True, "why": "harmless"},
-                    {"id": ids[1], "accept": False, "why": "an ignored test is a skipped test"}]
+        rejected = [{"id": i, "accept": i != ignored, "why": "an ignored test is a skipped test"} for i in ids]
         with self.assertRaisesRegex(LightjobError, "not accepted"):
             self.app.verdict(self.job, True, "", rejected)
         with self.assertRaisesRegex(LightjobError, "why must be a non-empty string"):
@@ -382,6 +387,38 @@ class SiblingTests(JobCase):
         self.assertEqual(second["siblings"][0]["commit"], self.sibling_commit)
 
 
+COMMENTED_FILES = {
+    "src/app.py": "def answer():\n    # note\n    return 42\n",
+    "src/lib.rs": "fn a() {}\n// note\n",
+    "src/doc.py": "\"\"\"Module.\"\"\"\n\n\ndef f():\n    \"\"\"Doc.\"\"\"\n    return 1\n",
+    "src/mark.py": "MARK = \"#\"\nURL = \"http://example.invalid/a\"\n",
+}
+
+
+class CommentTests(JobCase):
+    def test_comments_and_docstrings_become_open_items(self):
+        self.app.deliver(self.job, self.delivery(COMMENTED_FILES))
+        report = self.app.judge(self.job)
+        self.assertTrue(report["passed"])
+        found = [(i["kind"], i["file"], i["line"], i["text"], i["markers"]) for i in report["open_items"]]
+        self.assertEqual(sorted(found), [
+            ("comment", "src/app.py", 2, "# note", ["comment"]),
+            ("comment", "src/doc.py", 1, "\"\"\"Module.\"\"\"", ["docstring"]),
+            ("comment", "src/doc.py", 5, "\"\"\"Doc.\"\"\"", ["docstring"]),
+            ("comment", "src/lib.rs", 2, "// note", ["comment"]),
+        ])
+
+
+class CommentsAllowedTests(JobCase):
+    gate_lines = ["comments: allowed", GATE_ANSWER]
+
+    def test_comments_allowed_gives_no_comment_item(self):
+        self.app.deliver(self.job, self.delivery(COMMENTED_FILES))
+        report = self.app.judge(self.job)
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["open_items"], [])
+
+
 class NoDeviationTests(JobCase):
     def test_none_gives_no_item_while_a_real_deviation_does(self):
         notes = "# Notes\n\n## Deviations\n\nNone.\n"
@@ -414,6 +451,81 @@ class UnitTests(unittest.TestCase):
         ])
         hits = shortcut_hits(diff)
         self.assertEqual([(h["file"], h["line"]) for h in hits], [("tests/test_a.py", 1)])
+
+    def test_comment_markers_by_language(self):
+        diff = "\n".join([
+            "+++ b/src/a.rs",
+            "@@ -0,0 +1,6 @@",
+            "+// note",
+            "+    /// doc",
+            "+//! crate",
+            "+/* block",
+            "+ * more",
+            "+let s = \"// not a comment\";",
+            "+++ b/src/a.py",
+            "@@ -0,0 +1,3 @@",
+            "+x = 1  # trailing",
+            "+    # note",
+            "+y = \"# not a comment\"",
+            "+++ b/README.md",
+            "@@ -0,0 +1 @@",
+            "+# Title",
+        ])
+        hits = comment_hits(diff)
+        self.assertEqual([(h["file"], h["line"]) for h in hits],
+                         [("src/a.rs", 1), ("src/a.rs", 2), ("src/a.rs", 3), ("src/a.rs", 4), ("src/a.rs", 5),
+                          ("src/a.py", 2)])
+
+    def test_docstring_needs_a_def_class_or_module_start(self):
+        diff = "\n".join([
+            "+++ b/src/a.py",
+            "@@ -1,9 +1,15 @@",
+            " import os",
+            "+'''Not first.'''",
+            " def f(",
+            "     a,",
+            " ):",
+            "+",
+            "+    r\"\"\"Added under an existing header.\"\"\"",
+            "     return a",
+            " def g(): return 1",
+            "+\"\"\"After a one-line def.\"\"\"",
+            " class C:",
+            "+    '''Class doc.'''",
+            "     x = 1",
+            "+    y = '''",
+            "+'''",
+            "+++ b/src/b.py",
+            "@@ -0,0 +1,2 @@",
+            "+",
+            "+\"\"\"Module doc.\"\"\"",
+        ])
+        hits = comment_hits(diff)
+        self.assertEqual([(h["file"], h["line"], h["markers"]) for h in hits],
+                         [("src/a.py", 7, ["docstring"]), ("src/a.py", 12, ["docstring"]),
+                          ("src/b.py", 2, ["docstring"])])
+
+    def test_comments_gate_option(self):
+        self.assertTrue(parse_spec(make_spec(["comments: allowed", "cargo test"])).comments_allowed)
+        self.assertFalse(parse_spec(make_spec(["cargo test"])).comments_allowed)
+        with self.assertRaisesRegex(LightjobError, "must read comments: allowed"):
+            parse_spec(make_spec(["comments: forbidden", "cargo test"]))
+
+    def test_repository_holds_no_comment_or_docstring(self):
+        paths = sorted((ROOT / "lightjob").glob("*.py")) + sorted((ROOT / "tests").glob("*.py"))
+        self.assertTrue(paths)
+        for path in paths:
+            source = path.read_text(encoding="utf-8")
+            comments = [
+                (tok.start[0], tok.string)
+                for tok in tokenize.generate_tokens(io.StringIO(source).readline)
+                if tok.type == tokenize.COMMENT and not (tok.start[0] == 1 and tok.string.startswith("#!"))
+            ]
+            self.assertEqual(comments, [], path)
+            nodes = [node for node in ast.walk(ast.parse(source))
+                     if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))]
+            documented = [getattr(node, "name", "<module>") for node in nodes if ast.get_docstring(node) is not None]
+            self.assertEqual(documented, [], path)
 
     def test_none_lines_are_no_deviation(self):
         notes = "## Deviations\n- None.\nNO DEVIATIONS\n* no-deviations!\nnone of X\nChanged X.\n"

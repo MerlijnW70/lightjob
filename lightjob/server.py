@@ -40,7 +40,7 @@ TOOLS = [
     },
     {
         "name": "job_judge",
-        "description": "Judge the latest delivery: apply, scope, gate, shortcut scan and deviations.",
+        "description": "Judge the latest delivery: apply, scope, gate, shortcut and comment scan and deviations.",
         "inputSchema": {
             "type": "object",
             "properties": {"job": JOB},
