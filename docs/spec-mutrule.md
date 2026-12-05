@@ -20,7 +20,6 @@ bench/**
 
 ```lightjob-gate
 warm: true
-mutants: off
 python -m compileall -q lightjob tests bench
 python -m unittest discover -s tests -v
 ```
