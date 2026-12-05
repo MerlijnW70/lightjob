@@ -106,9 +106,12 @@ class JudgeAnswerTests(JobCase):
         report = self.app.judge(self.job)
         answer = judge_answer(report)
         not_run = "not run: the patches did not apply"
+        tail = "\n".join(report["checks"]["apply"]["detail"].splitlines()[-20:])
+        self.assertIn("patch does not apply", tail)
+        self.assertEqual(len(tail.splitlines()), min(20, len(report["checks"]["apply"]["detail"].splitlines())))
         self.assertEqual(answer["checks"], {"apply": {"passed": False, "failed": report["checks"]["apply"]["detail"]},
                                             "scope": {"passed": False, "failed": not_run},
-                                            "gate": {"passed": False, "failed": not_run},
+                                            "gate": {"passed": False, "failed": f"{not_run}\n{tail}"},
                                             "mutants": {"passed": False, "failed": not_run}})
         self.assertTrue(answer["checks"]["apply"]["failed"])
         self.assertEqual(answer["gate"], [])

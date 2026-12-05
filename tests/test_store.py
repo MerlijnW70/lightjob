@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from lightjob import store
-from lightjob.judge import GIT_ATTEMPTS, retried, undo_failed
+from lightjob.judge import GIT_ATTEMPTS, created_paths, retried, undo_failed
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_lightjob import GIT_ENV, git, load_tests
 
@@ -159,3 +159,33 @@ class GitRetryTests(unittest.TestCase):
             self.assertFalse((repo / ".git" / "rebase-apply").exists())
             self.assertEqual((repo / "a.txt").read_text(encoding="utf-8"), "other\n")
             self.assertEqual(git(["status", "--porcelain"], repo), "")
+
+    def test_undo_of_an_am_removes_files_its_patches_create(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            git(["init", "--quiet"], repo)
+            (repo / "a.txt").write_text("one\n", encoding="utf-8")
+            git(["add", "-A"], repo)
+            git(["commit", "--quiet", "-m", "one"], repo)
+            (repo / "a.txt").write_text("two\n", encoding="utf-8")
+            (repo / "new").mkdir()
+            (repo / "new" / "b.txt").write_text("born\n", encoding="utf-8")
+            git(["add", "-A"], repo)
+            git(["commit", "--quiet", "-m", "two"], repo)
+            git(["format-patch", "--quiet", "-1", "-o", str(base / "patches")], repo)
+            git(["reset", "--quiet", "--hard", "HEAD~1"], repo)
+            patch = next((base / "patches").iterdir())
+            self.assertEqual(created_paths(patch), ["new/b.txt"])
+            (repo / "new").mkdir()
+            (repo / "new" / "b.txt").write_text("left from a failed attempt\n", encoding="utf-8")
+            (repo / "keep.txt").write_text("untracked and kept\n", encoding="utf-8")
+            failed = subprocess.run(["git", "am", "--quiet", str(patch)], cwd=repo, env=GIT_ENV,
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertIn("already exists in working directory", failed.stderr)
+            undo_failed(["am", "--quiet", str(patch)], repo)
+            self.assertFalse((repo / "new" / "b.txt").exists())
+            self.assertTrue((repo / "keep.txt").is_file())
+            git(["am", "--quiet", str(patch)], repo)
+            self.assertEqual((repo / "new" / "b.txt").read_text(encoding="utf-8"), "born\n")

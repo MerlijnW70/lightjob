@@ -52,10 +52,20 @@ def retried(run, again, attempts=GIT_ATTEMPTS):
         again()
 
 
+def created_paths(patch):
+    lines = Path(patch).read_text(encoding="utf-8", errors="replace").splitlines()
+    return [after[6:] for before, after in zip(lines, lines[1:]) if before == "--- /dev/null" and after.startswith("+++ b/")]
+
+
 def undo_failed(args, cwd):
     if "am" in args:
         for undo in (["am", "--abort"], ["reset", "--quiet", "--hard"]):
             subprocess.run(["git", *undo], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True)
+        for arg in args:
+            patch = Path(cwd) / arg
+            if arg.endswith(".patch") and patch.is_file():
+                for rel in created_paths(patch):
+                    (Path(cwd) / rel).unlink(missing_ok=True)
     if args[:1] == ["clone"]:
         shutil.rmtree(Path(cwd) / args[-1], ignore_errors=True)
 
@@ -622,8 +632,9 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root, mut
                                                                      mutant_cache)
     else:
         not_run = "not run: the patches did not apply"
+        tail = "\n".join(detail.splitlines()[-20:])
         checks["scope"] = {"passed": False, "detail": not_run, "globs": scope}
-        checks["gate"] = {"passed": False, "detail": not_run, "timeout": timeout, "commands": []}
+        checks["gate"] = {"passed": False, "detail": f"{not_run}\n{tail}", "timeout": timeout, "commands": []}
         if gate.mutants is not None:
             checks["mutants"] = {"passed": False, "detail": not_run, "n": gate.mutants}
 
