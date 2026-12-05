@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 from lightjob.jobs import Lightjob
-from lightjob.judge import (check_brief, comment_hits, deviation_lines, deviation_refs, glob_regex, outside_scope,
+from lightjob.judge import (block_comment_after, check_brief, comment_hits, deviation_lines, deviation_refs, glob_regex, outside_scope,
                             parse_brief, parse_env, parse_examples, parse_spec, shortcut_hits)
 from lightjob.store import LightjobError
 
@@ -723,6 +723,27 @@ class UnitTests(unittest.TestCase):
             ("src/a.rs", 13, "*/"),
             ("src/a.rs", 17, "* added note"),
         ])
+
+    def test_block_comment_state_after_a_line(self):
+        cases = [
+            ("*/", True, False),
+            ("*//*", True, True),
+            ("// x", False, False),
+            ("/**/", False, False),
+            ("/*/", False, True),
+            ("\"\"/*", False, True),
+            ("\"abc", False, False),
+            ("\"a\"/*", False, True),
+            ("\"\\\\\"/*", False, True),
+            ("x/*", False, True),
+            ("", True, True),
+            ("", False, False),
+        ]
+        for text, inside, after in cases:
+            self.assertIs(block_comment_after(text, inside), after, (text, inside))
+
+    def test_lines_before_any_hunk_header_start_outside_a_block(self):
+        self.assertEqual(comment_hits("\n".join(["+++ b/src/a.rs", "+*slot = 1;"])), [])
 
     def test_a_block_comment_ends_with_its_hunk(self):
         diff = "\n".join([
