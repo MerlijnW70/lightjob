@@ -54,7 +54,8 @@ def retried(run, again, attempts=GIT_ATTEMPTS):
 
 def undo_failed(args, cwd):
     if "am" in args:
-        subprocess.run(["git", "am", "--abort"], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True)
+        for undo in (["am", "--abort"], ["reset", "--quiet", "--hard"]):
+            subprocess.run(["git", *undo], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True)
     if args[:1] == ["clone"]:
         shutil.rmtree(Path(cwd) / args[-1], ignore_errors=True)
 
@@ -504,7 +505,7 @@ def is_clone(path):
 
 def fresh_clone(repo, commit, clone):
     git(["clone", "--quiet", "--shared", "--no-checkout", repo, str(clone)], cwd=clone.parent)
-    git(["checkout", "--quiet", "--detach", commit], cwd=clone)
+    git(["checkout", "--quiet", "--force", "--detach", commit], cwd=clone)
 
 
 def reset_warm_clone(clone, commit, keep):

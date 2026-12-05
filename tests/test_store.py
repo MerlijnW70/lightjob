@@ -154,5 +154,8 @@ class GitRetryTests(unittest.TestCase):
                                     stdin=subprocess.DEVNULL, capture_output=True)
             self.assertNotEqual(failed.returncode, 0)
             self.assertTrue((repo / ".git" / "rebase-apply").is_dir())
+            (repo / "a.txt").write_text("half applied\n", encoding="utf-8")
             undo_failed(["-c", "user.name=x", "am", "--quiet", str(patch)], repo)
             self.assertFalse((repo / ".git" / "rebase-apply").exists())
+            self.assertEqual((repo / "a.txt").read_text(encoding="utf-8"), "other\n")
+            self.assertEqual(git(["status", "--porcelain"], repo), "")
