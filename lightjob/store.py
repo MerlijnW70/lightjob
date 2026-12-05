@@ -3,7 +3,10 @@ import json
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
+
+REPLACE_SECONDS = 2.0
 
 
 class LightjobError(Exception):
@@ -22,7 +25,22 @@ def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def write_atomic(path, data):
+def replace_with_retry(source, target, replace, seconds):
+    deadline = time.monotonic() + seconds
+    delay = 0.01
+    while True:
+        try:
+            replace(source, target)
+            return
+        except PermissionError:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise
+            time.sleep(min(delay, left))
+            delay = min(delay * 2, 0.2)
+
+
+def write_atomic(path, data, replace=os.replace, seconds=REPLACE_SECONDS):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
@@ -31,7 +49,7 @@ def write_atomic(path, data):
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        replace_with_retry(tmp, path, replace, seconds)
     except BaseException:
         if os.path.exists(tmp):
             os.remove(tmp)

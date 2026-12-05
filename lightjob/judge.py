@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import signal
 import subprocess
 import tarfile
@@ -39,17 +40,34 @@ SKIP_CONSTRUCT = re.compile(r"@(?:\w+\.)*" + SKIP_NAMES + r"\b"
                             r"|\bt\.Skip(?:Now|f)?\(")
 STRING_LITERAL = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`")
 JUDGE_IDENTITY = ["-c", "user.name=lightjob judge", "-c", "user.email=judge@lightjob.invalid"]
+ACCESS_DENIED = "Permission denied"
+GIT_ATTEMPTS = 3
+
+
+def retried(run, again, attempts=GIT_ATTEMPTS):
+    for attempt in range(1, attempts + 1):
+        proc = run()
+        if proc.returncode == 0 or ACCESS_DENIED not in proc.stderr or attempt == attempts:
+            return proc
+        again()
+
+
+def undo_failed(args, cwd):
+    if "am" in args:
+        subprocess.run(["git", "am", "--abort"], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True)
+    if args[:1] == ["clone"]:
+        shutil.rmtree(Path(cwd) / args[-1], ignore_errors=True)
 
 
 def git(args, cwd, check=True):
-    proc = subprocess.run(
+    proc = retried(lambda: subprocess.run(
         ["git", "-c", "core.quotePath=false", *args],
         cwd=cwd,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
-    )
+    ), lambda: undo_failed(args, cwd))
     if check and proc.returncode != 0:
         raise LightjobError(f"git {' '.join(args)} failed in {cwd}: {proc.stderr.strip()}")
     return proc

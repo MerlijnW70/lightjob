@@ -15,7 +15,8 @@ from pathlib import Path
 
 from lightjob.jobs import Lightjob
 from lightjob.judge import (block_comment_after, check_brief, comment_hits, deviation_lines, deviation_refs, glob_regex, outside_scope,
-                            parse_brief, parse_env, parse_examples, parse_spec, shortcut_hits)
+                            parse_brief, parse_env, parse_examples, parse_spec, retried, shortcut_hits,
+                            undo_failed)
 from lightjob.store import LightjobError
 
 SUITES = []
@@ -143,8 +144,8 @@ def make_spec(gate_lines, extra=(), requirements=REQUIREMENTS):
 
 
 def git(args, cwd):
-    proc = subprocess.run(["git", *args], cwd=cwd, env=GIT_ENV, stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True)
+    proc = retried(lambda: subprocess.run(["git", *args], cwd=cwd, env=GIT_ENV, stdin=subprocess.DEVNULL,
+                                          capture_output=True, text=True), lambda: undo_failed(args, cwd))
     if proc.returncode != 0:
         raise AssertionError(f"git {args} failed: {proc.stderr}")
     return proc.stdout.strip()
