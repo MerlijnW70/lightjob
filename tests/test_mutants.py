@@ -112,10 +112,14 @@ class MutantUnitTests(unittest.TestCase):
         self.assertEqual(parse_spec(mutant_spec(["mutants: 10", "x"])).mutants, 10)
         self.assertEqual(parse_spec(mutant_spec(["mutants: 1", "x"])).mutants, 1)
         self.assertEqual(parse_spec(mutant_spec(["mutants: 100", "x"])).mutants, 100)
-        self.assertIsNone(parse_spec(mutant_spec(["x"])).mutants)
-        for bad in ("0", "101", "ten", "-1", ""):
-            with self.assertRaisesRegex(LightjobError, "must read mutants: <n> with n from 1 to 100"):
-                parse_spec(mutant_spec([f"mutants: {bad}", "x"]))
+        self.assertEqual(parse_spec(mutant_spec(["x"])).mutants, 10)
+        self.assertIsNone(parse_spec(mutant_spec(["mutants: off", "x"])).mutants)
+        for bad in ("0", "101", "ten", "-1", "", "Off", "off now", "no"):
+            line = f"mutants: {bad}".strip()
+            with self.assertRaises(LightjobError) as caught:
+                parse_spec(mutant_spec([line, "x"]))
+            self.assertIn(repr(line), str(caught.exception))
+            self.assertIn("must read mutants: <n> with n from 1 to 100, or mutants: off", str(caught.exception))
 
     def test_every_operator_in_a_fixed_order(self):
         found = mutants.file_mutants("src/ops.py", OPERATORS.encode("utf-8"), set(range(1, 10)))
@@ -292,11 +296,45 @@ class MutantJobTests(MutantJobCase):
 class NoMutantsLineTests(MutantJobCase):
     gate_lines = ["warm: true", UNITTEST_GATE]
 
-    def test_without_the_gate_line_nothing_changes(self):
+    def test_without_the_gate_line_the_check_runs_with_ten(self):
+        self.assertEqual(self.app.brief(self.job)["gate"]["mutants"], 10)
+        report = self.judged({"src/app.py": APP, "tests/test_app.py": APP_TESTS})
+        check = report["checks"]["mutants"]
+        self.assertEqual({k: check[k] for k in ("n", "made", "killed", "survived", "uncovered")},
+                         {"n": 10, "made": 6, "killed": 4, "survived": 1, "uncovered": 1})
+        self.assertEqual([(i["kind"], i["line"], i["verdict"]) for i in report["open_items"]],
+                         [("mutant", 6, "survived"), ("mutant", 7, "uncovered")])
+
+    def test_without_the_gate_line_and_no_python_line_made_is_zero(self):
+        report = self.judged({"src/data.txt": "text\n"})
+        check = report["checks"]["mutants"]
+        self.assertEqual((check["n"], check["made"], check["passed"]), (10, 0, True))
+        self.assertEqual(report["open_items"], [])
+
+
+class MutantsOffTests(MutantJobCase):
+    gate_lines = ["warm: true", "mutants: off", UNITTEST_GATE]
+
+    def test_off_gives_no_mutants_check(self):
+        self.assertEqual(self.app.brief(self.job)["gate"]["mutants"], "off")
+        report = self.judged({"src/data.txt": "text\n"})
+        self.assertNotIn("mutants", report["checks"])
+        self.assertEqual(report["open_items"], [])
+
+    def test_off_skips_added_python_lines_too(self):
         report = self.judged({"src/app.py": APP, "tests/test_app.py": APP_TESTS})
         self.assertNotIn("mutants", report["checks"])
         self.assertEqual(report["open_items"], [])
-        self.assertNotIn("mutants", self.app.brief(self.job)["gate"])
+
+
+class MutantsCountTests(MutantJobCase):
+    gate_lines = ["warm: true", "mutants: 3", UNITTEST_GATE]
+
+    def test_a_number_sets_n(self):
+        self.assertEqual(self.app.brief(self.job)["gate"]["mutants"], 3)
+        report = self.judged({"src/app.py": APP, "tests/test_app.py": APP_TESTS})
+        check = report["checks"]["mutants"]
+        self.assertEqual((check["n"], check["made"]), (3, 3))
 
 
 if __name__ == "__main__":

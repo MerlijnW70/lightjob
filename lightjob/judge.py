@@ -27,7 +27,7 @@ SHORTCUT_MARKERS = (
 PYTHON_SUFFIXES = (".py",)
 C_STYLE_SUFFIXES = (".rs", ".js", ".ts", ".c", ".h", ".cpp", ".go", ".java")
 PYTHON_COMMENT_PREFIXES = ("#",)
-C_STYLE_COMMENT_PREFIXES = ("//", "///", "//!", "/*", "*")
+C_STYLE_COMMENT_PREFIXES = ("//", "///", "//!", "/*")
 DOCSTRING_OPEN = re.compile(r"[rRuU]?(\"\"\"|''')")
 HEADER_START = re.compile(r"(async\s+def|def|class)\s")
 DIFF_CONTEXT = "--unified=1000000"
@@ -66,7 +66,7 @@ class GateSpec:
     keep: list = field(default_factory=list)
     siblings: list = field(default_factory=list)
     comments_allowed: bool = False
-    mutants: int = None
+    mutants: int = mutants.DEFAULT_MUTANTS
 
 
 SIBLING = re.compile(r"(?P<name>[A-Za-z0-9._-]+)=(?P<path>.+)@(?P<commit>[^@\s]+)")
@@ -103,9 +103,12 @@ def parse_spec(text):
                 raise LightjobError(f"the gate line {line!r} must read comments: allowed")
             spec.comments_allowed = True
         elif key == "mutants":
-            if re.fullmatch(r"[0-9]+", value) is None or not                     mutants.MIN_MUTANTS <= int(value) <= mutants.MAX_MUTANTS:
+            if value == "off":
+                spec.mutants = None
+                continue
+            if re.fullmatch(r"[0-9]+", value) is None or not mutants.MIN_MUTANTS <= int(value) <= mutants.MAX_MUTANTS:
                 raise LightjobError(f"the gate line {line!r} must read mutants: <n> with n from "
-                                    f"{mutants.MIN_MUTANTS} to {mutants.MAX_MUTANTS}")
+                                    f"{mutants.MIN_MUTANTS} to {mutants.MAX_MUTANTS}, or mutants: off")
             spec.mutants = int(value)
         elif key == "keep":
             if not value:
@@ -313,20 +316,50 @@ class DocstringTracker:
         return False
 
 
+def block_comment_after(text, inside):
+    i = 0
+    while i < len(text):
+        if inside:
+            end = text.find("*/", i)
+            if end < 0:
+                return True
+            inside = False
+            i = end + 2
+        elif text.startswith("//", i):
+            return False
+        elif text.startswith("/*", i):
+            inside = True
+            i += 2
+        elif text[i] == "\"":
+            i += 1
+            while i < len(text) and text[i] != "\"":
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+        else:
+            i += 1
+    return inside
+
+
 def comment_hits(diff):
     hits = []
     tracker = DocstringTracker(1)
+    in_block = False
     for path, line_no, text, added in new_lines(diff):
         if text is None:
             tracker = DocstringTracker(line_no)
+            in_block = False
             continue
         prefixes = comment_prefixes(path)
         if not prefixes:
             continue
         docstring = path.endswith(PYTHON_SUFFIXES) and tracker.opens_docstring(text)
+        star = False
+        if prefixes is C_STYLE_COMMENT_PREFIXES:
+            star = in_block and text.lstrip().startswith("*")
+            in_block = block_comment_after(text, in_block)
         if not added:
             continue
-        if text.lstrip().startswith(prefixes):
+        if star or text.lstrip().startswith(prefixes):
             hits.append({"file": path, "line": line_no, "text": text.strip(), "markers": ["comment"]})
         elif docstring:
             hits.append({"file": path, "line": line_no, "text": text.strip(), "markers": ["docstring"]})

@@ -413,6 +413,16 @@ class CommentTests(JobCase):
         ])
 
 
+class StarCommentTests(JobCase):
+    def test_deref_is_no_comment_and_a_star_in_a_block_is(self):
+        files = {"src/lib.rs": "fn f(slot: &mut i32) {\n    *slot = 1;\n    /* block\n     * note\n     */\n}\n"}
+        self.app.deliver(self.job, self.delivery(files))
+        report = self.app.judge(self.job)
+        found = [(i["kind"], i["file"], i["line"], i["text"]) for i in report["open_items"]]
+        self.assertEqual(found, [("comment", "src/lib.rs", 3, "/* block"), ("comment", "src/lib.rs", 4, "* note"),
+                                 ("comment", "src/lib.rs", 5, "*/")])
+
+
 class CommentsAllowedTests(JobCase):
     gate_lines = ["comments: allowed", GATE_ANSWER]
 
@@ -464,6 +474,13 @@ FULL_REQUIREMENTS = (
 )
 
 
+MUTATION_RULE = (
+    "Every added line in a language lightjob can mutate is mutated by the judge; each mutant your tests let "
+    "survive is an open item that blocks a pass until the judge accepts it. Write tests that fail when any "
+    "added line changes."
+)
+
+
 class BriefTests(JobCase):
     def spec_text(self):
         return make_spec(self.gate_lines, [FENCE + "lightjob-env", "LJ_FLAG=on", FENCE, ""], FULL_REQUIREMENTS)
@@ -488,8 +505,11 @@ class BriefTests(JobCase):
         self.assertEqual(brief["gate"]["commands"], [GATE_ANSWER])
         self.assertFalse(brief["gate"]["comments_allowed"])
         self.assertEqual(brief["env"], {"LJ_FLAG": "on"})
-        self.assertEqual(len(brief["rules"]), 7)
+        self.assertEqual(brief["gate"]["mutants"], 10)
+        self.assertEqual(len(brief["rules"]), 8)
         self.assertIn("English only.", brief["rules"])
+        self.assertEqual(brief["rules"][2], "No skipped tests, no special cases for tests, no TODOs.")
+        self.assertEqual(brief["rules"][3], MUTATION_RULE)
         self.assertIn(f"git format-patch {self.commit}..HEAD", brief["deliver"]["text"])
         self.assertEqual(brief["deliver"]["patches"], f"git format-patch {self.commit}..HEAD")
         self.assertEqual(sorted(brief["deliver"]["directory"]), ["gate.log", "notes.md", "patches/"])
@@ -665,6 +685,56 @@ class UnitTests(unittest.TestCase):
         self.assertEqual([(h["file"], h["line"]) for h in hits],
                          [("src/a.rs", 1), ("src/a.rs", 2), ("src/a.rs", 3), ("src/a.rs", 4), ("src/a.rs", 5),
                           ("src/a.py", 2)])
+
+    def test_star_lines_count_only_inside_a_block_comment(self):
+        diff = "\n".join([
+            "+++ b/src/a.rs",
+            "@@ -1,3 +1,16 @@",
+            " fn f(slot: &mut i32) {",
+            "+    *slot = 1;",
+            "+    let p = \"/* not a block\";",
+            "+    *slot = 2;",
+            "+    let q = \"a\\\"/*\";",
+            "+    *slot = 3;",
+            "+    // /* inside a line comment",
+            "+    *slot = 4;",
+            "+    /* one line */ *slot = 5;",
+            "+    *slot = 6;",
+            "+    /*",
+            "+     * note",
+            "+     */",
+            "+    *slot = 7;",
+            " }",
+            "     /* opened in context",
+            "+     * added note",
+            "      */",
+            "+    *slot = 8;",
+            "+++ b/src/b.rs",
+            "@@ -1,1 +1,2 @@",
+            "+ * no block in this hunk",
+            " fn g() {}",
+        ])
+        hits = comment_hits(diff)
+        self.assertEqual([(h["file"], h["line"], h["text"]) for h in hits], [
+            ("src/a.rs", 7, "// /* inside a line comment"),
+            ("src/a.rs", 9, "/* one line */ *slot = 5;"),
+            ("src/a.rs", 11, "/*"),
+            ("src/a.rs", 12, "* note"),
+            ("src/a.rs", 13, "*/"),
+            ("src/a.rs", 17, "* added note"),
+        ])
+
+    def test_a_block_comment_ends_with_its_hunk(self):
+        diff = "\n".join([
+            "+++ b/src/a.rs",
+            "@@ -1,1 +1,2 @@",
+            "+/* open",
+            " x",
+            "@@ -9,1 +10,2 @@",
+            "+*slot = 1;",
+            " y",
+        ])
+        self.assertEqual([(h["line"], h["text"]) for h in comment_hits(diff)], [(1, "/* open")])
 
     def test_docstring_needs_a_def_class_or_module_start(self):
         diff = "\n".join([

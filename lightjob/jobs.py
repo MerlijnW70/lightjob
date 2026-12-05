@@ -12,6 +12,9 @@ RULES = (
     "English only.",
     "No comments and no docstrings, unless the gate says `comments: allowed`.",
     "No skipped tests, no special cases for tests, no TODOs.",
+    "Every added line in a language lightjob can mutate is mutated by the judge; each mutant your tests let "
+    "survive is an open item that blocks a pass until the judge accepts it. Write tests that fail when any "
+    "added line changes.",
     "Every number written comes from a command that was run.",
     "Each deviation names the requirement or edge case it touches (`R<n>` or `E<n>`), or `none`.",
     "Commit only source files.",
@@ -301,9 +304,8 @@ class Lightjob:
         parsed = judge.parse_brief(text)
         patches = f"git format-patch {job['commit']}..HEAD"
         gate_brief = {"commands": gate.commands, "timeout": gate.timeout, "warm": gate.warm, "keep": gate.keep,
-                      "siblings": gate.siblings, "comments_allowed": gate.comments_allowed}
-        if gate.mutants is not None:
-            gate_brief["mutants"] = gate.mutants
+                      "siblings": gate.siblings, "comments_allowed": gate.comments_allowed,
+                      "mutants": "off" if gate.mutants is None else gate.mutants}
         return {
             "job": job["id"],
             "title": job["title"],
