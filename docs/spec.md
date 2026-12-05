@@ -1,0 +1,77 @@
+# lightjob: a minimal MCP server for small build jobs with a strict judge
+
+One developer hands small, written build jobs to AI workers, judges each delivery strictly and fast, and pays (in a local ledger) only for work that passes. lightjob is that loop and nothing more: Python 3.11+ standard library only, one stdio MCP server, state in plain JSON files.
+
+## The loop
+
+1. `job_post` pins a spec: a markdown file inside a git repository at a commit. The job keeps the spec's sha256 and the repository path, the commit, and a bounty.
+2. A worker builds and calls `job_deliver` with a directory holding `patches/` (git format-patch output), `notes.md` and logs. lightjob copies it into the job's store, makes a tar and keeps its sha256. A delivery can never change after it is made. A new round is a new delivery.
+3. `job_judge` checks the delivery itself and does not trust the worker's logs. See "Strict judge" below.
+4. `job_verdict` records the judge's decision. To pass, every check must have passed and every open item must be answered. A fail records a reason, which `job_status` shows to the worker for the next round.
+5. `job_pay` writes a payment to the ledger. It only does so for a job whose latest delivery has a passing verdict tied to that delivery's sha256.
+
+## Strict judge (`job_judge`)
+
+The spec file must hold two fenced blocks. `lightjob-scope` lists the paths a delivery may change, one glob per line. `lightjob-gate` lists the commands to run, one per line, all of which must exit 0. `job_judge`:
+
+- clones the repository (`git clone --shared`) into a fresh directory under the job store, checks out the pinned commit, and applies the delivery's patches with `git am`. If any patch fails to apply, the check fails.
+- **scope:** lists every path the patches change, and fails on any path that matches no scope glob.
+- **gate:** runs each gate command in the clone with a time limit (default 1800 s each, set by a `timeout:` line in the gate block). It keeps the full output in a log file with its sha256, and records each exit code and wall time. Any non-zero exit fails the check.
+- **shortcut scan:** looks at the added lines of the diff for `TODO`, `FIXME`, `XXX`, `todo!(`, `unimplemented!(`, `#[ignore`, `@pytest.mark.skip`, `allow(` and `noqa`, and for skip, disable or bypass wording near test code. Each hit becomes an open item with the file, line and text.
+- **deviations:** every line under a heading `Deviations` in the delivery's `notes.md` becomes an open item.
+- returns the report: the checks with their results, the log paths and hashes, and the open items with their ids.
+
+`job_verdict(job, pass, reason, answers)` takes `answers`: one entry per open item id, each with `accept` true or false and a non-empty `why`. It refuses a pass that is missing any of these:
+
+- a judge report for the latest delivery;
+- passed apply, scope and gate checks;
+- an answer for every open item, with every one accepted.
+
+A fail needs a non-empty reason. A verdict always names the delivery sha256 it judges.
+
+## Tools
+
+`job_post(spec, repo, commit, bounty, title)`, `job_deliver(job, dir)`, `job_judge(job)`, `job_verdict(job, pass, reason, answers)`, `job_pay(job)`, `job_status(job?)`. `job_status` with no job lists all jobs with their state, rounds and bounty. With a job, it gives the full history: deliveries, reports, verdicts and payment. Nothing else is in scope: no networking, no chain, no accounts.
+
+Errors come back as MCP tool results with `isError` true and a message saying what is wrong and what would fix it.
+
+## State
+
+All state lives under a directory given by `--dir` (default `./.lightjob`): `jobs/<id>/job.json`, `jobs/<id>/deliveries/<n>/` (the copy, the tar and its sha256), `jobs/<id>/reports/<n>.json`, logs, and `ledger.json`. Writes are atomic: write a temporary file, then rename it.
+
+## Tests
+
+`tests/` uses `unittest` and builds a throwaway git repository in a temporary directory, with a spec holding scope and gate blocks (the gate runs `python -c` commands). It covers, at least:
+
+- a clean delivery that passes all the way to payment;
+- a patch outside scope, which fails;
+- a failing gate command, which fails;
+- a patch that does not apply;
+- a `TODO` and a `#[ignore` in added lines, which become open items;
+- a pass refused while an item is unanswered or rejected;
+- `job_pay` refused before a pass, and refused for an older delivery's pass after a new delivery;
+- a spec changed after posting, which `job_judge` refuses with a sha256 mismatch;
+- the MCP protocol itself, over stdio: `initialize`, `tools/list`, one `tools/call`.
+
+## Scope
+
+`lightjob/` (the package), `tests/`, `README.md` (how to run it and register it as an MCP server), `pyproject.toml`.
+
+```lightjob-scope
+lightjob/**
+tests/**
+README.md
+pyproject.toml
+```
+
+## Gate
+
+```lightjob-gate
+python -m compileall -q lightjob tests
+python -m unittest discover -s tests -v
+```
+
+## Rules for this job
+
+- Standard library only. English only. No quick fixes: no skipped tests, no special cases for tests, no TODOs. What cannot be done properly goes under "Deviations" in `notes.md`.
+- Deliver into a directory: `patches/` (`git format-patch <base>..HEAD`), `notes.md` (what was built, the gate's commands and exit codes, deviations) and `gate.log`. Announce its path and the sha256 of a tar of it.
