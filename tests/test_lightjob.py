@@ -996,6 +996,22 @@ class UnitTests(unittest.TestCase):
         with self.assertRaisesRegex(LightjobError, "'1BAD=x'"):
             parse_env(make_spec(["x"], [FENCE + "lightjob-env", "1BAD=x", FENCE]))
 
+    def test_indented_lines_belong_to_the_deviation_above(self):
+        limits = ["  - " + text for text in ("a 64 KiB cap", "no retry", "one thread", "UTF-8 only", "no colour",
+                                             "no Windows paths", "no sockets")]
+        notes = "\n".join(["# Notes", "## Deviations", "- E2: limits:", *limits, "- R1: shorter output", "",
+                           "## Gate", "  - not a deviation"])
+        found = deviation_lines(notes)
+        self.assertEqual(found, ["- E2: limits: " + " ".join(item.strip() for item in limits), "- R1: shorter output"])
+        self.assertEqual([deviation_refs(line) for line in found], [["E2"], ["R1"]])
+        nested = deviation_lines("## Deviations\n- kept the old cap\n    * because of R3\n\tand E1\n- other\n")
+        self.assertEqual(nested, ["- kept the old cap * because of R3 and E1", "- other"])
+        self.assertEqual(deviation_refs(nested[0]), ["R3", "E1"])
+        self.assertEqual(deviation_lines("## Deviations\n  - first, indented\n  - second\n    - its detail\n"),
+                         ["- first, indented", "- second - its detail"])
+        self.assertEqual(deviation_lines("## Deviations\n- None.\n## Deviations\n  - R2: own item\n"),
+                         ["- R2: own item"])
+
     def test_deviation_lines_stop_at_next_heading(self):
         self.assertEqual(deviation_lines("## Deviations\nA\n\n## Next\nB\n"), ["A"])
         self.assertEqual(deviation_lines("# Notes\nnothing\n"), [])

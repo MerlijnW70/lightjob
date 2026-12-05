@@ -439,14 +439,20 @@ NO_DEVIATION = ("none", "nodeviations")
 
 def deviation_lines(notes):
     lines = []
+    indents = []
     inside = False
     for line in notes.replace("\r\n", "\n").split("\n"):
         heading = re.match(r"\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$", line)
+        indent = len(line) - len(line.lstrip())
         if heading:
             inside = heading.group(1).strip().lower() == "deviations"
+            indents = []
         elif inside and line.strip():
-            if re.sub(r"[\W_]+", "", line.lower()) not in NO_DEVIATION:
+            if indents and indent > indents[-1]:
+                lines[-1] += " " + line.strip()
+            elif re.sub(r"[\W_]+", "", line.lower()) not in NO_DEVIATION:
                 lines.append(line.strip())
+                indents.append(indent)
     return lines
 
 
