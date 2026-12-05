@@ -97,6 +97,17 @@ TOOLS = [
         },
     },
     {
+        "name": "job_gate",
+        "description": "Run the job's gate in your clone: per command the exit code and seconds, and the last "
+                       "30 output lines of a failing command.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job": JOB, "dir": {"type": "string", "description": "Your clone of the job's repository."}},
+            "required": ["job", "dir"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "job_status",
         "description": "Without job: all jobs with state, rounds and bounty. With job: its full history.",
         "inputSchema": {"type": "object", "properties": {"job": JOB}, "additionalProperties": False},
@@ -161,6 +172,8 @@ def call_tool(app, name, args):
         return app.verdict(args.get("job"), args.get("pass"), args.get("reason"), args.get("answers"))
     if name == "job_pay":
         return app.pay(args.get("job"))
+    if name == "job_gate":
+        return app.gate(args.get("job"), args.get("dir"))
     if name == "job_brief":
         return brief_answer(app.brief(args.get("job")))
     return app.status(args.get("job"))
@@ -170,7 +183,7 @@ def tool_result(app, params):
     name = params.get("name")
     args = params.get("arguments") or {}
     if name not in TOOL_NAMES:
-        return error_content(f"unknown tool {name!r}; tools/list gives the seven job_ tools")
+        return error_content(f"unknown tool {name!r}; tools/list gives the eight job_ tools")
     if not isinstance(args, dict):
         return error_content("arguments must be an object")
     allowed = set(TOOL_NAMES[name]["inputSchema"]["properties"])

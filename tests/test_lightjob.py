@@ -506,7 +506,7 @@ class BriefTests(JobCase):
         self.assertFalse(brief["gate"]["comments_allowed"])
         self.assertEqual(brief["env"], {"LJ_FLAG": "on"})
         self.assertEqual(brief["gate"]["mutants"], 10)
-        self.assertEqual(len(brief["rules"]), 8)
+        self.assertEqual(len(brief["rules"]), 9)
         self.assertIn("English only.", brief["rules"])
         self.assertEqual(brief["rules"][2], "No skipped tests, no special cases for tests, no TODOs.")
         self.assertEqual(brief["rules"][3], MUTATION_RULE)
@@ -860,7 +860,7 @@ class McpTests(unittest.TestCase):
                 send({"jsonrpc": "2.0", "method": "notifications/initialized"})
                 listed = ask({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
                 names = sorted(t["name"] for t in listed["result"]["tools"])
-                self.assertEqual(names, ["job_brief", "job_deliver", "job_judge", "job_pay", "job_post",
+                self.assertEqual(names, ["job_brief", "job_deliver", "job_gate", "job_judge", "job_pay", "job_post",
                                          "job_status", "job_verdict"])
                 called = ask({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                               "params": {"name": "job_status", "arguments": {}}})

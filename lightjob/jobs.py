@@ -1,10 +1,11 @@
 import shutil
 import subprocess
 import tarfile
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import judge
+from . import context, judge
 from .store import LightjobError, Store, read_json, sha256_bytes, sha256_file, write_atomic, write_json
 
 
@@ -19,7 +20,10 @@ RULES = (
     "Each deviation names the requirement or edge case it touches (`R<n>` or `E<n>`), or `none`.",
     "Commit only source files.",
     "Never change the job's repository itself; work in a clone.",
+    "Run the gate with job_gate; do not read full logs.",
 )
+FINAL_MESSAGE = "Final message: the delivery sha256, the gate result, the deviations. Nothing else."
+GATE_TAIL = 30
 
 
 def now():
@@ -76,6 +80,7 @@ class Lightjob:
         committed = self._committed_spec(repo_path, sha, rel)
         judge.parse_spec(committed.decode("utf-8", errors="replace"))
         judge.check_brief(committed.decode("utf-8", errors="replace"))
+        context.context_items(repo_path, sha, context.parse_context(committed.decode("utf-8", errors="replace")) or [])
 
         job_id = self.store.new_job_id()
         job = {
@@ -306,6 +311,8 @@ class Lightjob:
         gate_brief = {"commands": gate.commands, "timeout": gate.timeout, "warm": gate.warm, "keep": gate.keep,
                       "siblings": gate.siblings, "comments_allowed": gate.comments_allowed,
                       "mutants": "off" if gate.mutants is None else gate.mutants}
+        refs = context.parse_context(text)
+        extra = {} if refs is None else {"context": context.context_items(job["repo"], job["commit"], refs)}
         return {
             "job": job["id"],
             "title": job["title"],
@@ -319,6 +326,7 @@ class Lightjob:
             "scope": gate.scope,
             "gate": gate_brief,
             "env": judge.parse_env(text),
+            **extra,
             "rules": list(RULES),
             "deliver": {
                 "directory": {"patches/": patches, "notes.md": "what was built, the gate result and a Deviations "
@@ -326,10 +334,32 @@ class Lightjob:
                 "patches": patches,
                 "call": {"tool": "job_deliver", "arguments": {"job": job["id"], "dir": "<the delivery directory>"}},
                 "text": f"Make a directory holding patches/ from {patches}, notes.md and gate.log, "
-                        f"then call job_deliver(job=\"{job['id']}\", dir=<that directory>).",
+                        f"then call job_deliver(job=\"{job['id']}\", dir=<that directory>). {FINAL_MESSAGE}",
             },
             "rounds": self.rounds(job),
         }
+
+    def gate(self, job_id, directory):
+        job = self.store.load_job(str(job_id))
+        committed = self._committed_spec(job["repo"], job["commit"], job["spec"]["rel"])
+        text = committed.decode("utf-8", errors="replace")
+        gate, env = judge.parse_spec(text), judge.parse_env(text)
+        clone = Path(_text(directory, "dir")).resolve()
+        known = judge.is_clone(clone) and judge.git(["cat-file", "-e", job["commit"] + "^{commit}"], cwd=clone,
+                                                    check=False).returncode == 0
+        if not known:
+            raise LightjobError(f"dir {clone} is not a git clone of the job's repository {job['repo']}; "
+                                "give the path of your clone")
+        rows = []
+        with tempfile.TemporaryDirectory() as logs:
+            for number, command in enumerate(gate.commands):
+                result = judge.run_gate_command(command, clone, gate.timeout, Path(logs) / f"{number}.log", env)
+                row = [result["exit_code"], result["seconds"]]
+                if result["exit_code"] != 0:
+                    lines = Path(result["log"]).read_text(encoding="utf-8", errors="replace").splitlines()
+                    row.append("\n".join(lines[-GATE_TAIL:]))
+                rows.append(row)
+        return rows
 
     @staticmethod
     def rounds(job):
