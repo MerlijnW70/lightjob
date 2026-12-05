@@ -20,6 +20,7 @@ RULES = (
     "Each deviation names the requirement or edge case it touches (`R<n>` or `E<n>`), or `none`.",
     "Commit only source files.",
     "Never change the job's repository itself; work in a clone.",
+    "Iterate with job_gate; run it with full=true once before delivering.",
     "Run the gate with job_gate; do not read full logs.",
 )
 FINAL_MESSAGE = "Final message: the delivery sha256, the gate result, the deviations. Nothing else."
@@ -309,7 +310,7 @@ class Lightjob:
         parsed = judge.parse_brief(text)
         patches = f"git format-patch {job['commit']}..HEAD"
         gate_brief = {"commands": gate.commands, "timeout": gate.timeout, "warm": gate.warm, "keep": gate.keep,
-                      "siblings": gate.siblings, "comments_allowed": gate.comments_allowed,
+                      "siblings": gate.siblings, "comments_allowed": gate.comments_allowed, "fast": gate.fast,
                       "mutants": "off" if gate.mutants is None else gate.mutants}
         refs = context.parse_context(text)
         extra = {} if refs is None else {"context": context.context_items(job["repo"], job["commit"], refs)}
@@ -339,7 +340,9 @@ class Lightjob:
             "rounds": self.rounds(job),
         }
 
-    def gate(self, job_id, directory):
+    def gate(self, job_id, directory, full=False):
+        if not isinstance(full, bool):
+            raise LightjobError("full must be true or false")
         job = self.store.load_job(str(job_id))
         committed = self._committed_spec(job["repo"], job["commit"], job["spec"]["rel"])
         text = committed.decode("utf-8", errors="replace")
@@ -350,16 +353,17 @@ class Lightjob:
         if not known:
             raise LightjobError(f"dir {clone} is not a git clone of the job's repository {job['repo']}; "
                                 "give the path of your clone")
+        speed = "fast" if gate.fast and not full else "full"
         rows = []
         with tempfile.TemporaryDirectory() as logs:
-            for number, command in enumerate(gate.commands):
+            for number, command in enumerate(gate.fast if speed == "fast" else gate.commands):
                 result = judge.run_gate_command(command, clone, gate.timeout, Path(logs) / f"{number}.log", env)
                 row = [result["exit_code"], result["seconds"]]
                 if result["exit_code"] != 0:
                     lines = Path(result["log"]).read_text(encoding="utf-8", errors="replace").splitlines()
                     row.append("\n".join(lines[-GATE_TAIL:]))
                 rows.append(row)
-        return rows
+        return {"gate": speed, "commands": rows}
 
     @staticmethod
     def rounds(job):

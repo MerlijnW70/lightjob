@@ -98,11 +98,13 @@ TOOLS = [
     },
     {
         "name": "job_gate",
-        "description": "Run the job's gate in your clone: per command the exit code and seconds, and the last "
-                       "30 output lines of a failing command.",
+        "description": "Run the job's gate in your clone: the fast gate when the spec has fast lines, else the full "
+                       "gate; full=true always runs the full gate. Per command the exit code and seconds, and the "
+                       "last 30 output lines of a failing command.",
         "inputSchema": {
             "type": "object",
-            "properties": {"job": JOB, "dir": {"type": "string", "description": "Your clone of the job's repository."}},
+            "properties": {"job": JOB, "dir": {"type": "string", "description": "Your clone of the job's repository."},
+                           "full": {"type": "boolean", "description": "Run the full gate even when fast lines exist."}},
             "required": ["job", "dir"],
             "additionalProperties": False,
         },
@@ -173,7 +175,7 @@ def call_tool(app, name, args):
     if name == "job_pay":
         return app.pay(args.get("job"))
     if name == "job_gate":
-        return app.gate(args.get("job"), args.get("dir"))
+        return app.gate(args.get("job"), args.get("dir"), args.get("full", False))
     if name == "job_brief":
         return brief_answer(app.brief(args.get("job")))
     return app.status(args.get("job"))

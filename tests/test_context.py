@@ -248,7 +248,9 @@ class GateTests(JobCase):
     def test_failing_command_gives_its_last_thirty_lines(self):
         error, text = self.gate(self.clone())
         self.assertFalse(error)
-        rows = json.loads(text)
+        answer = json.loads(text)
+        self.assertEqual(answer["gate"], "full")
+        rows = answer["commands"]
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0], [0, rows[0][1]])
         self.assertIsInstance(rows[0][1], float)
@@ -270,7 +272,7 @@ class PassingGateTests(JobCase):
         worker = self.base / "mine"
         git(["clone", "--quiet", str(self.repo), str(worker)], self.base)
         (worker / "src" / "app.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
-        rows = self.app.gate(self.job, str(worker))
+        rows = self.app.gate(self.job, str(worker))["commands"]
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][0], 0)
         self.assertEqual(len(rows[0]), 2)

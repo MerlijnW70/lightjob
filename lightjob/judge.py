@@ -68,6 +68,7 @@ class GateSpec:
     keep: list = field(default_factory=list)
     siblings: list = field(default_factory=list)
     comments_allowed: bool = False
+    fast: list = field(default_factory=list)
     mutants: int = DEFAULT_MUTANTS
     mutants_budget: float = DEFAULT_BUDGET
 
@@ -85,7 +86,7 @@ def parse_spec(text):
         raise LightjobError("the spec has no ```lightjob-gate block; add one with one command per line")
     spec = GateSpec(scope=scope, commands=[])
     for line in gate:
-        option = re.fullmatch(r"(timeout|warm|keep|sibling|comments|mutants|mutants-budget):\s*(.*)", line)
+        option = re.fullmatch(r"(timeout|warm|keep|sibling|comments|mutants|mutants-budget|fast):\s*(.*)", line)
         if option is None:
             spec.commands.append(line)
             continue
@@ -119,6 +120,10 @@ def parse_spec(text):
                 raise LightjobError(f"the gate line {line!r} must read mutants-budget: <s> with s from "
                                     f"{mutants.MIN_BUDGET} to {mutants.MAX_BUDGET} seconds")
             spec.mutants_budget = float(value)
+        elif key == "fast":
+            if not value:
+                raise LightjobError(f"the gate line {line!r} must name a command after fast:")
+            spec.fast.append(value)
         elif key == "keep":
             if not value:
                 raise LightjobError(f"the gate line {line!r} must name a path glob to keep")
