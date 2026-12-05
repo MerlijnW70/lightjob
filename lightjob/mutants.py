@@ -235,6 +235,48 @@ def run_harness(request, folder, name, cwd, env, timeout, log_path):
             "outcome": outcome, "log": str(log_path)}
 
 
+def cover_groups(ids, n):
+    count = max(1, min(n, len(ids)))
+    return [ids[index::count] for index in range(count)]
+
+
+def merge_coverage(outcomes, ids):
+    hits = {}
+    for outcome in outcomes:
+        for path, lines in outcome["hits"].items():
+            for line, tests in lines.items():
+                hits.setdefault(path, {}).setdefault(line, set()).update(tests)
+    seconds = {test["id"]: test["seconds"] for outcome in outcomes for test in outcome["tests"]}
+    return {"tracer": outcomes[0]["tracer"], "tests": [{"id": i, "seconds": seconds[i]} for i in ids],
+            "failed": list(dict.fromkeys(f for outcome in outcomes for f in outcome["failed"])),
+            "hits": {path: {line: sorted(lines[line]) for line in sorted(lines, key=int)}
+                     for path, lines in hits.items()}}
+
+
+def parallel_cover(argv, targets, tracer, folder, clone, run_env, limit, log_root):
+    start = time.monotonic()
+    logs = Path(log_root) / "mutants"
+    listed = run_harness({"mode": "list", "argv": argv}, folder, "list", clone, run_env, limit, logs / "list.log")
+    if listed["outcome"] is None:
+        return {**listed, "seconds": round(time.monotonic() - start, 3), "groups": 0}
+    ids = listed["outcome"]["tests"]
+    groups = cover_groups(ids, os.cpu_count() or 1)
+    left = limit - (time.monotonic() - start)
+
+    def one(index):
+        return run_harness({"mode": "cover", "argv": argv, "targets": targets, "tracer": tracer,
+                            "tests": groups[index]}, folder, f"cover-{index + 1}", clone, run_env, left,
+                           logs / f"cover-{index + 1}.log")
+
+    with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+        runs = list(pool.map(one, range(len(groups))))
+    bad = next((r for r in runs if r["outcome"] is None), None)
+    outcome = None if bad else merge_coverage([r["outcome"] for r in runs], ids)
+    worst = bad or runs[0]
+    return {"exit_code": worst["exit_code"], "timed_out": any(r["timed_out"] for r in runs), "outcome": outcome,
+            "log": worst["log"], "seconds": round(time.monotonic() - start, 3), "groups": len(groups)}
+
+
 def selected_tests(mutant, clone, coverage):
     hits = coverage["hits"].get(norm(Path(clone) / mutant.file), {})
     ids = set()
@@ -290,8 +332,7 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
     folder = Path(work) / "mutants"
     targets = sorted({norm(Path(clone) / m.file) for m in mutants})
     cover_limit = min(gate.timeout, deadline - time.monotonic())
-    cover = run_harness({"mode": "cover", "argv": argv, "targets": targets, "tracer": tracer}, folder, "cover",
-                        clone, run_env, cover_limit, Path(log_root) / "mutants" / "cover.log")
+    cover = parallel_cover(argv, targets, tracer, folder, clone, run_env, cover_limit, log_root)
     if cover["timed_out"] and cover_limit < gate.timeout:
         record["mutants"] = [{**describe(m), "verdict": "not_run", "reason": "budget"} for m in mutants]
         record["not_run"] = len(mutants)
@@ -301,7 +342,7 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
         return finish(f"the coverage run failed (exit code {cover['exit_code']}, timed out "
                       f"{cover['timed_out']}); see {cover['log']}")
     record["coverage"] = {"tracer": coverage["tracer"], "tests": len(coverage["tests"]),
-                          "seconds": cover["seconds"]}
+                          "seconds": cover["seconds"], "groups": cover["groups"]}
     if coverage["failed"]:
         record["coverage"]["failed"] = coverage["failed"]
         return finish("baseline failing")

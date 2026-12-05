@@ -132,6 +132,9 @@ def cover(request):
     else:
         start_settrace(recorder)
     tests = list(flatten(collect(request["argv"])))
+    if "tests" in request:
+        wanted = set(request["tests"])
+        tests = [test for test in tests if test.id() in wanted]
     result = CoverResult(recorder)
     unittest.TestSuite(tests).run(result)
     sys.settrace(None)
@@ -147,6 +150,10 @@ def cover(request):
         "failed": failed,
         "hits": hits,
     }
+
+
+def listing(request):
+    return {"tests": [test.id() for test in flatten(collect(request["argv"]))]}
 
 
 class MutantLoader(importlib.machinery.SourceFileLoader):
@@ -232,10 +239,10 @@ def main(argv):
     sys.dont_write_bytecode = True
     with open(argv[1], "r", encoding="utf-8") as handle:
         request = json.load(handle)
-    outcome = cover(request) if request["mode"] == "cover" else run(request)
+    outcome = {"cover": cover, "list": listing}.get(request["mode"], run)(request)
     with open(request["out"], "w", encoding="utf-8") as handle:
         json.dump(outcome, handle)
-    if request["mode"] == "cover":
+    if request["mode"] != "run":
         return 0
     return 1 if outcome["killed"] else 0
 
