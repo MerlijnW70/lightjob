@@ -119,5 +119,5 @@ class RepositoryBudgetTests(unittest.TestCase):
             self.assertEqual((gate.mutants, gate.mutants_budget), (3, 60))
             self.assertEqual((record["made"], record["not_run"]), (3, 0))
             self.assertEqual(record["coverage"]["groups"], min(os.cpu_count(), record["coverage"]["tests"]))
-            self.assertEqual(record["killed"] + record["survived"] + record["uncovered"], 3)
+            self.assertEqual(record["killed"] + record["survived"] + record["uncovered"], 3, record["coverage"])
             self.assertLess(record["seconds"], 60)
