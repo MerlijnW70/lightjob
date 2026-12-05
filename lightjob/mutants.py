@@ -18,7 +18,6 @@ HARNESS = Path(__file__).resolve().with_name("mutharness.py")
 IMPORT = "<import>"
 MIN_MUTANTS = 1
 MAX_MUTANTS = 100
-DEFAULT_MUTANTS = 10
 COMPARE_SWAPS = {
     ast.Lt: ("<", "<="),
     ast.LtE: ("<=", "<"),

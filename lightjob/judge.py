@@ -12,6 +12,7 @@ from . import mutants
 from .store import LightjobError, sha256_file
 
 DEFAULT_TIMEOUT = 1800
+DEFAULT_MUTANTS = 10
 
 SHORTCUT_MARKERS = (
     "TODO",
@@ -66,7 +67,7 @@ class GateSpec:
     keep: list = field(default_factory=list)
     siblings: list = field(default_factory=list)
     comments_allowed: bool = False
-    mutants: int = mutants.DEFAULT_MUTANTS
+    mutants: int = DEFAULT_MUTANTS
 
 
 SIBLING = re.compile(r"(?P<name>[A-Za-z0-9._-]+)=(?P<path>.+)@(?P<commit>[^@\s]+)")

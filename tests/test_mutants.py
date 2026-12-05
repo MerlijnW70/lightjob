@@ -121,6 +121,12 @@ class MutantUnitTests(unittest.TestCase):
             self.assertIn(repr(line), str(caught.exception))
             self.assertIn("must read mutants: <n> with n from 1 to 100, or mutants: off", str(caught.exception))
 
+    def test_mutants_imports_before_judge(self):
+        root = Path(__file__).resolve().parents[1]
+        proc = subprocess.run([sys.executable, "-c", "from lightjob import mutants, judge; print(judge.GateSpec([], []).mutants)"],
+                              cwd=root, capture_output=True, text=True)
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "10"), proc.stderr)
+
     def test_every_operator_in_a_fixed_order(self):
         found = mutants.file_mutants("src/ops.py", OPERATORS.encode("utf-8"), set(range(1, 10)))
         self.assertEqual(labels(found), [
