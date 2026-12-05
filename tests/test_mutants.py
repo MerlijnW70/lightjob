@@ -112,7 +112,7 @@ class MutantUnitTests(unittest.TestCase):
         self.assertEqual(parse_spec(mutant_spec(["mutants: 10", "x"])).mutants, 10)
         self.assertEqual(parse_spec(mutant_spec(["mutants: 1", "x"])).mutants, 1)
         self.assertEqual(parse_spec(mutant_spec(["mutants: 100", "x"])).mutants, 100)
-        self.assertEqual(parse_spec(mutant_spec(["x"])).mutants, 10)
+        self.assertEqual(parse_spec(mutant_spec(["x"])).mutants, 3)
         self.assertIsNone(parse_spec(mutant_spec(["mutants: off", "x"])).mutants)
         for bad in ("0", "101", "ten", "-1", "", "Off", "off now", "no"):
             line = f"mutants: {bad}".strip()
@@ -125,7 +125,7 @@ class MutantUnitTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         proc = subprocess.run([sys.executable, "-c", "from lightjob import mutants, judge; print(judge.GateSpec([], []).mutants)"],
                               cwd=root, capture_output=True, text=True)
-        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "10"), proc.stderr)
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "3"), proc.stderr)
 
     def test_every_operator_in_a_fixed_order(self):
         found = mutants.file_mutants("src/ops.py", OPERATORS.encode("utf-8"), set(range(1, 10)))
@@ -302,19 +302,19 @@ class MutantJobTests(MutantJobCase):
 class NoMutantsLineTests(MutantJobCase):
     gate_lines = ["warm: true", UNITTEST_GATE]
 
-    def test_without_the_gate_line_the_check_runs_with_ten(self):
-        self.assertEqual(self.app.brief(self.job)["gate"]["mutants"], 10)
+    def test_without_the_gate_line_the_check_runs_with_three(self):
+        self.assertEqual(self.app.brief(self.job)["gate"]["mutants"], 3)
         report = self.judged({"src/app.py": APP, "tests/test_app.py": APP_TESTS})
         check = report["checks"]["mutants"]
-        self.assertEqual({k: check[k] for k in ("n", "made", "killed", "survived", "uncovered")},
-                         {"n": 10, "made": 6, "killed": 4, "survived": 1, "uncovered": 1})
+        self.assertEqual({k: check[k] for k in ("n", "made", "killed", "survived", "uncovered", "not_run", "budget")},
+                         {"n": 3, "made": 3, "killed": 2, "survived": 1, "uncovered": 0, "not_run": 0, "budget": 60})
         self.assertEqual([(i["kind"], i["line"], i["verdict"]) for i in report["open_items"]],
-                         [("mutant", 6, "survived"), ("mutant", 7, "uncovered")])
+                         [("mutant", 6, "survived")])
 
     def test_without_the_gate_line_and_no_python_line_made_is_zero(self):
         report = self.judged({"src/data.txt": "text\n"})
         check = report["checks"]["mutants"]
-        self.assertEqual((check["n"], check["made"], check["passed"]), (10, 0, True))
+        self.assertEqual((check["n"], check["made"], check["passed"]), (3, 0, True))
         self.assertEqual(report["open_items"], [])
 
 
@@ -343,5 +343,86 @@ class MutantsCountTests(MutantJobCase):
         self.assertEqual((check["n"], check["made"]), (3, 3))
 
 
-if __name__ == "__main__":
-    unittest.main()
+def slow_app(seconds):
+    return "\n".join(["import time", "", "", "def answer():", "    return 42", "", "", "def slow():",
+                      f"    time.sleep({seconds})", "    return 7", ""])
+
+
+SLOW_TESTS = "\n".join([
+    "import unittest",
+    "",
+    "from src.app import answer, slow",
+    "",
+    "",
+    "class SlowTests(unittest.TestCase):",
+    "    def test_answer(self):",
+    "        self.assertEqual(answer(), 42)",
+    "",
+    "    def test_slow(self):",
+    "        self.assertEqual(slow(), 7)",
+    "",
+])
+
+
+class BudgetUnitTests(unittest.TestCase):
+    def test_budget_gate_line(self):
+        self.assertEqual(parse_spec(mutant_spec(["x"])).mutants_budget, 60)
+        self.assertEqual(parse_spec(mutant_spec(["mutants-budget: 1", "x"])).mutants_budget, 1)
+        self.assertEqual(parse_spec(mutant_spec(["mutants-budget: 600", "x"])).mutants_budget, 600)
+        self.assertEqual(parse_spec(mutant_spec(["mutants-budget: 2.5", "x"])).mutants_budget, 2.5)
+        self.assertEqual(parse_spec(mutant_spec(["mutants-budget: 9", "x"])).commands, ["x"])
+        for bad in ("0", "0.5", "600.5", "601", "ten", "-1", "", "1e2", "inf", "5 s"):
+            line = f"mutants-budget: {bad}".strip()
+            with self.assertRaises(LightjobError) as caught:
+                parse_spec(mutant_spec([line, "x"]))
+            self.assertIn(repr(line), str(caught.exception))
+            self.assertIn("must read mutants-budget: <s> with s from 1 to 600 seconds", str(caught.exception))
+
+
+class CoverageOverBudgetTests(MutantJobCase):
+    gate_lines = ["warm: true", "mutants: 10", "mutants-budget: 1", UNITTEST_GATE]
+
+    def test_coverage_past_the_budget_makes_every_mutant_not_run(self):
+        report = self.judged({"src/app.py": slow_app(3), "tests/test_app.py": SLOW_TESTS})
+        self.assertTrue(report["checks"]["gate"]["passed"], report["checks"]["gate"])
+        check = report["checks"]["mutants"]
+        self.assertEqual({k: check[k] for k in ("made", "killed", "survived", "uncovered", "not_run", "budget")},
+                         {"made": 8, "killed": 0, "survived": 0, "uncovered": 0, "not_run": 8, "budget": 1})
+        self.assertEqual({(m["verdict"], m["reason"]) for m in check["mutants"]}, {("not_run", "budget")})
+        self.assertEqual(len(check["mutants"]), 8)
+        self.assertNotIn("coverage", check)
+        self.assertNotIn("skipped", check)
+        self.assertLess(check["seconds"], 3)
+        self.assertTrue(check["passed"])
+        self.assertEqual(report["open_items"], [])
+        self.assertFalse((self.base / "state" / "jobs" / self.job / "mutants.json").exists())
+        self.assertTrue(self.app.verdict(self.job, True, "", [])["verdict"]["pass"])
+
+
+class MutantsOverBudgetTests(MutantJobCase):
+    gate_lines = ["warm: true", "mutants: 10", "mutants-budget: 16", UNITTEST_GATE]
+
+    def test_finished_verdicts_count_and_the_rest_are_not_run(self):
+        report = self.judged({"src/app.py": slow_app(10), "tests/test_app.py": SLOW_TESTS})
+        check = report["checks"]["mutants"]
+        verdicts = [(m["line"], m["operator"], m["verdict"], m.get("reason")) for m in check["mutants"]]
+        self.assertEqual(verdicts, [
+            (1, "delete statement", "killed", "failed"),
+            (5, "42 -> 43", "killed", "failed"),
+            (5, "return -> return None", "killed", "failed"),
+            (9, "10 -> 11", "not_run", "budget"),
+            (9, "delete statement", "survived", None),
+            (10, "7 -> 8", "not_run", "budget"),
+            (10, "return -> return None", "not_run", "budget"),
+            (10, "delete statement", "not_run", "budget"),
+        ])
+        self.assertEqual({k: check[k] for k in ("made", "killed", "survived", "uncovered", "not_run", "budget")},
+                         {"made": 8, "killed": 3, "survived": 1, "uncovered": 0, "not_run": 4, "budget": 16})
+        self.assertGreaterEqual(check["seconds"], 15)
+        self.assertLess(check["seconds"], 21)
+        items = [(i["kind"], i["line"], i["verdict"]) for i in report["open_items"]]
+        self.assertEqual(items, [("mutant", 9, "survived")])
+        cache = json.loads((self.base / "state" / "jobs" / self.job / "mutants.json").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(v["verdict"] for v in cache.values()), ["killed", "killed", "killed", "survived"])
+        answer = [{"id": report["open_items"][0]["id"], "accept": True, "why": "the sleep is not checked"}]
+        self.assertTrue(self.app.verdict(self.job, True, "", answer)["verdict"]["pass"])

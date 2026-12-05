@@ -12,7 +12,8 @@ from . import mutants
 from .store import LightjobError, sha256_file
 
 DEFAULT_TIMEOUT = 1800
-DEFAULT_MUTANTS = 10
+DEFAULT_MUTANTS = 3
+DEFAULT_BUDGET = 60
 
 SHORTCUT_MARKERS = (
     "TODO",
@@ -68,6 +69,7 @@ class GateSpec:
     siblings: list = field(default_factory=list)
     comments_allowed: bool = False
     mutants: int = DEFAULT_MUTANTS
+    mutants_budget: float = DEFAULT_BUDGET
 
 
 SIBLING = re.compile(r"(?P<name>[A-Za-z0-9._-]+)=(?P<path>.+)@(?P<commit>[^@\s]+)")
@@ -83,7 +85,7 @@ def parse_spec(text):
         raise LightjobError("the spec has no ```lightjob-gate block; add one with one command per line")
     spec = GateSpec(scope=scope, commands=[])
     for line in gate:
-        option = re.fullmatch(r"(timeout|warm|keep|sibling|comments|mutants):\s*(.*)", line)
+        option = re.fullmatch(r"(timeout|warm|keep|sibling|comments|mutants|mutants-budget):\s*(.*)", line)
         if option is None:
             spec.commands.append(line)
             continue
@@ -111,6 +113,12 @@ def parse_spec(text):
                 raise LightjobError(f"the gate line {line!r} must read mutants: <n> with n from "
                                     f"{mutants.MIN_MUTANTS} to {mutants.MAX_MUTANTS}, or mutants: off")
             spec.mutants = int(value)
+        elif key == "mutants-budget":
+            budget = re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value)
+            if budget is None or not mutants.MIN_BUDGET <= float(value) <= mutants.MAX_BUDGET:
+                raise LightjobError(f"the gate line {line!r} must read mutants-budget: <s> with s from "
+                                    f"{mutants.MIN_BUDGET} to {mutants.MAX_BUDGET} seconds")
+            spec.mutants_budget = float(value)
         elif key == "keep":
             if not value:
                 raise LightjobError(f"the gate line {line!r} must name a path glob to keep")

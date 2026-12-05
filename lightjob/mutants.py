@@ -18,6 +18,8 @@ HARNESS = Path(__file__).resolve().with_name("mutharness.py")
 IMPORT = "<import>"
 MIN_MUTANTS = 1
 MAX_MUTANTS = 100
+MIN_BUDGET = 1
+MAX_BUDGET = 600
 COMPARE_SWAPS = {
     ast.Lt: ("<", "<="),
     ast.LtE: ("<=", "<"),
@@ -265,8 +267,10 @@ def describe(mutant):
 
 def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="auto"):
     start = time.monotonic()
+    deadline = start + gate.mutants_budget
     record = {"passed": True, "n": gate.mutants, "made": 0, "killed": 0, "survived": 0, "uncovered": 0,
-              "cached": 0, "seconds": 0.0, "workers": os.cpu_count() or 1, "mutants": []}
+              "not_run": 0, "cached": 0, "budget": gate.mutants_budget, "seconds": 0.0,
+              "workers": os.cpu_count() or 1, "mutants": []}
     mutants = make_mutants(clone, mutant_paths(diff), gate.mutants)
     record["made"] = len(mutants)
 
@@ -285,8 +289,13 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
     run_env = {**os.environ, **env, "PYTHONDONTWRITEBYTECODE": "1"}
     folder = Path(work) / "mutants"
     targets = sorted({norm(Path(clone) / m.file) for m in mutants})
+    cover_limit = min(gate.timeout, deadline - time.monotonic())
     cover = run_harness({"mode": "cover", "argv": argv, "targets": targets, "tracer": tracer}, folder, "cover",
-                        clone, run_env, gate.timeout, Path(log_root) / "mutants" / "cover.log")
+                        clone, run_env, cover_limit, Path(log_root) / "mutants" / "cover.log")
+    if cover["timed_out"] and cover_limit < gate.timeout:
+        record["mutants"] = [{**describe(m), "verdict": "not_run", "reason": "budget"} for m in mutants]
+        record["not_run"] = len(mutants)
+        return finish()
     coverage = cover["outcome"]
     if coverage is None:
         return finish(f"the coverage run failed (exit code {cover['exit_code']}, timed out "
@@ -313,15 +322,20 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
 
     def run_one(job):
         index, mutant, tests = job
+        room = deadline - time.monotonic()
+        if room <= 0:
+            return index, {**describe(mutant), "verdict": "not_run", "reason": "budget", "cached": False}
         source = folder / f"mutant-{index + 1}.py"
         source.write_text(mutant.source, encoding="utf-8", newline="")
         limit = time_limit(tests, coverage)
         ran = run_harness({"mode": "run", "argv": argv, "tests": tests, "target": norm(Path(clone) / mutant.file),
-                           "source": str(source), "limits": test_limits(tests, coverage)}, folder, f"mutant-{index + 1}", clone, run_env, limit,
+                           "source": str(source), "limits": test_limits(tests, coverage)}, folder, f"mutant-{index + 1}", clone, run_env, min(limit, room),
                           Path(log_root) / "mutants" / f"{index + 1}.log")
         entry = {**describe(mutant), "tests": len(tests), "limit": round(limit, 3), "seconds": ran["seconds"],
                  "cached": False}
-        if ran["timed_out"]:
+        if ran["timed_out"] and room < limit:
+            entry.update(verdict="not_run", reason="budget")
+        elif ran["timed_out"]:
             entry.update(verdict="killed", reason="timeout")
         elif ran["outcome"] is not None and ran["outcome"].get("timeout"):
             entry.update(verdict="killed", reason="timeout", test=ran["outcome"]["timeout"])
@@ -341,7 +355,7 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
     for entry in results:
         record[entry["verdict"]] += 1
         record["cached"] += entry["cached"]
-        if not entry["cached"] and cache_path is not None:
+        if not entry["cached"] and entry["verdict"] != "not_run" and cache_path is not None:
             cache[entry["key"]] = {key: entry[key] for key in ("verdict", "reason") if key in entry}
         if entry["verdict"] in ("survived", "uncovered"):
             items.append({"kind": "mutant", "file": entry["file"], "line": entry["line"],

@@ -505,7 +505,7 @@ class BriefTests(JobCase):
         self.assertEqual(brief["gate"]["commands"], [GATE_ANSWER])
         self.assertFalse(brief["gate"]["comments_allowed"])
         self.assertEqual(brief["env"], {"LJ_FLAG": "on"})
-        self.assertEqual(brief["gate"]["mutants"], 10)
+        self.assertEqual(brief["gate"]["mutants"], 3)
         self.assertEqual(len(brief["rules"]), 9)
         self.assertIn("English only.", brief["rules"])
         self.assertEqual(brief["rules"][2], "No skipped tests, no special cases for tests, no TODOs.")
