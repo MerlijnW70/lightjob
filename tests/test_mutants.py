@@ -239,6 +239,7 @@ class MutantJobTests(MutantJobCase):
         self.assertIsInstance(check["seconds"], float)
         self.assertEqual(check["workers"], os.cpu_count())
         self.assertEqual(check["coverage"]["tests"], 2)
+        self.assertEqual(check["skipped_files"], [])
         verdicts = [(m["line"], m["operator"], m["verdict"], m.get("reason")) for m in check["mutants"]]
         self.assertEqual(verdicts, [
             (2, "42 -> 43", "killed", "failed"),
@@ -298,6 +299,34 @@ class MutantJobTests(MutantJobCase):
         self.assertGreaterEqual(hang["seconds"], hang["limit"])
         self.assertEqual(by_line[(6, "0 -> 1")]["verdict"], "survived")
         self.assertEqual(by_line[(7, "!= -> ==")]["reason"], "failed")
+
+
+class UnreachedFileTests(MutantJobCase):
+    def spec_text(self):
+        return mutant_spec(self.gate_lines, scope=("src/**", "tests/**", "bench/**"))
+
+    def test_a_file_no_test_executes_is_skipped_and_gives_no_item(self):
+        report = self.judged({"bench/x.py": APP, "src/app.py": APP, "tests/test_app.py": APP_TESTS})
+        self.assertTrue(report["checks"]["scope"]["passed"], report["checks"]["scope"])
+        check = report["checks"]["mutants"]
+        self.assertEqual(check["skipped_files"], ["bench/x.py"])
+        self.assertEqual({m["file"] for m in check["mutants"]}, {"src/app.py"})
+        self.assertEqual((check["n"], check["made"], check["uncovered"]), (10, 6, 1))
+        self.assertEqual([(m["line"], m["operator"]) for m in check["mutants"]], [
+            (2, "42 -> 43"), (2, "return -> return None"), (6, "< -> <="), (7, "return -> return None"),
+            (8, "return -> return None"), (8, "delete statement")])
+        self.assertEqual([(i["file"], i["line"], i["verdict"]) for i in report["open_items"]],
+                         [("src/app.py", 6, "survived"), ("src/app.py", 7, "uncovered")])
+
+    def test_only_unreached_files_give_no_mutants(self):
+        report = self.judged({"bench/x.py": APP, "bench/y.py": LOOP_APP, "tests/test_app.py": (
+            "import unittest\n\n\nclass AppTests(unittest.TestCase):\n    def test_alone(self):\n"
+            "        self.assertEqual(min(5, 3), 3)\n")})
+        self.assertTrue(report["checks"]["gate"]["passed"], report["checks"]["gate"])
+        check = report["checks"]["mutants"]
+        self.assertEqual(check["skipped_files"], ["bench/x.py", "bench/y.py"])
+        self.assertEqual((check["made"], check["mutants"]), (0, []))
+        self.assertEqual(report["open_items"], [])
 
 
 class NoMutantsLineTests(MutantJobCase):

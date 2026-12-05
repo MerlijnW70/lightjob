@@ -313,7 +313,8 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
     record = {"passed": True, "n": gate.mutants, "made": 0, "killed": 0, "survived": 0, "uncovered": 0,
               "not_run": 0, "cached": 0, "budget": gate.mutants_budget, "seconds": 0.0,
               "workers": os.cpu_count() or 1, "mutants": []}
-    mutants = make_mutants(clone, mutant_paths(diff), gate.mutants)
+    lines = mutant_paths(diff)
+    mutants = make_mutants(clone, lines, gate.mutants)
     record["made"] = len(mutants)
 
     def finish(skipped=None):
@@ -330,7 +331,7 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
         return finish("the gate has no python -m unittest command")
     run_env = {**os.environ, **env, "PYTHONDONTWRITEBYTECODE": "1"}
     folder = Path(work) / "mutants"
-    targets = sorted({norm(Path(clone) / m.file) for m in mutants})
+    targets = sorted({norm(Path(clone) / path) for path in lines if (Path(clone) / path).is_file()})
     cover_limit = min(gate.timeout, deadline - time.monotonic())
     cover = parallel_cover(argv, targets, tracer, folder, clone, run_env, cover_limit, log_root)
     if cover["timed_out"] and cover_limit < gate.timeout:
@@ -346,6 +347,10 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
     if coverage["failed"]:
         record["coverage"]["failed"] = coverage["failed"]
         return finish("baseline failing")
+    reached = {path: found for path, found in lines.items() if coverage["hits"].get(norm(Path(clone) / path))}
+    record["skipped_files"] = sorted(set(lines) - set(reached))
+    mutants = make_mutants(clone, reached, gate.mutants)
+    record["made"] = len(mutants)
 
     cache = read_json(cache_path) if cache_path is not None and Path(cache_path).is_file() else {}
     results = [None] * len(mutants)
