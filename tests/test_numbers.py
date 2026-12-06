@@ -106,13 +106,15 @@ class LogReadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             base = Path(tmp)
             (base / "gate.log").write_bytes(b"one\n")
-            (base / "other.log").write_text("no\n", encoding="utf-8")
+            (base / "other.log").write_bytes(b"two\n")
+            (base / "notes.md").write_text("9 s\n", encoding="utf-8")
             with tarfile.open(base / "d.tar", "w") as tar:
+                tar.add(base / "other.log", "sub/run.log")
                 tar.add(base / "gate.log", "gate.log")
-                tar.add(base / "other.log", "sub/gate.log")
-            self.assertEqual(read_delivered_log(base / "d.tar"), "one\n")
+                tar.add(base / "notes.md", "notes.md")
+            self.assertEqual(read_delivered_log(base / "d.tar"), "one\ntwo\n")
             with tarfile.open(base / "e.tar", "w") as tar:
-                tar.add(base / "other.log", "other.log")
+                tar.add(base / "notes.md", "notes.md")
             self.assertEqual(read_delivered_log(base / "e.tar"), "")
             logs = base / "logs"
             logs.mkdir()

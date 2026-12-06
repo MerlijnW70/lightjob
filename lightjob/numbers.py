@@ -46,10 +46,9 @@ def measured_numbers(notes):
 
 def read_delivered_log(tar_path):
     with tarfile.open(tar_path) as tar:
-        for member in tar.getmembers():
-            if member.isfile() and member.name.replace("\\", "/") == "gate.log":
-                return tar.extractfile(member).read().decode("utf-8", errors="replace")
-    return ""
+        members = sorted((m for m in tar.getmembers() if m.isfile() and m.name.endswith(".log")),
+                         key=lambda m: m.name.replace("\\", "/"))
+        return "".join(tar.extractfile(m).read().decode("utf-8", errors="replace") for m in members)
 
 
 def read_judge_logs(log_root):
