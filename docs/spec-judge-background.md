@@ -9,7 +9,7 @@ R4: A judging runs while its status file exists, the report does not, no exit co
 R5: `job_judge` takes an optional integer `wait` from 0 to 110 (default 90; a bool or other value is refused). It returns the report's answer, as today, when the latest delivery has a report. While a judging of it runs, it waits up to `wait` seconds for the report. With neither, it starts a judging (R2) and waits the same way. If the report has not come when the wait ends, it answers `{"job", "delivery", "state": "judging", "seconds"}` (seconds since the start).
 R6: A judging that failed (R4) is answered once with `{"job", "delivery", "state": "failed", "failure", "log"}` and its status file is removed, so the next `job_judge` starts a new one. A second caller that finds the status file of a running judging never starts another, also when two servers race (the `O_EXCL` create decides).
 R7: `job_deliver`, `job_gate`, `job_close`, `job_verdict`, `job_pay` and `job_merge` refuse while a judging of the job runs, naming the delivery and its seconds; `job_status` with `job` shows it as `judging: {"delivery", "seconds"}`.
-R8: `judge_answer` and `evidence_images` in server.py pass an answer with `state` through unchanged. The README's `job_judge` row mentions `wait` and the `judging` answer; the tool schema lists `wait` with minimum 0 and maximum 110.
+R8: `judge_answer` and `evidence_images` in server.py pass an answer with `state` through unchanged; for answers without `state` they behave as today, so their existing tests in `tests/test_server.py`, `tests/test_evidence.py`, `tests/test_question.py` and `tests/test_repeat.py` may gain cases but keep every current assertion. The README's `job_judge` row mentions `wait` and the `judging` answer; the tool schema lists `wait` with minimum 0 and maximum 110.
 R9: Tests in `tests/test_judge_background.py`: a judging that finishes within `wait`; a gate command that sleeps longer than `wait` giving `judging`, then the report through a new `Lightjob` on the same state directory; `wait` 0 returning `judging` at once; a second call during a judging not starting another (one log, one child); a child killed by its process id giving `failed` with its log tail, then a new judging; a stale heartbeat counting as failed; each R7 refusal; `wait` of -1, 111, true and 1.5 refused; the status file read mid-write retried.
 
 ```lightjob-context
@@ -25,6 +25,9 @@ tests/test_judge_background.py
 tests/test_server.py
 tests/test_lightjob.py
 tests/test_readme.py
+tests/test_evidence.py
+tests/test_question.py
+tests/test_repeat.py
 README.md
 ```
 
