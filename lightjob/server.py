@@ -166,6 +166,18 @@ TOOLS = [
         },
     },
     {
+        "name": "job_merge",
+        "description": "Merge a job whose latest delivery passed: clone the repository at its HEAD, apply the "
+                       "delivery's patches, run the merge commands there, and only if all pass apply the same "
+                       "patches to the repository itself; any failure leaves the repository as it was.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job": JOB},
+            "required": ["job"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "job_status",
         "description": "Without job: all jobs with state, rounds and bounty. With job: its full history.",
         "inputSchema": {"type": "object", "properties": {"job": JOB}, "additionalProperties": False},
@@ -257,6 +269,8 @@ def call_tool(app, name, args):
     if name == "job_answer":
         return app.answer(args.get("job"), args.get("question"), args.get("text"), args.get("spec"),
                           args.get("commit"))
+    if name == "job_merge":
+        return app.merge(args.get("job"))
     if name == "job_brief":
         return brief_answer(app.brief(args.get("job")))
     return app.status(args.get("job"))
@@ -266,7 +280,7 @@ def tool_result(app, params):
     name = params.get("name")
     args = params.get("arguments") or {}
     if name not in TOOL_NAMES:
-        return error_content(f"unknown tool {name!r}; tools/list gives the twelve job_ tools")
+        return error_content(f"unknown tool {name!r}; tools/list gives the thirteen job_ tools")
     if not isinstance(args, dict):
         return error_content("arguments must be an object")
     allowed = set(TOOL_NAMES[name]["inputSchema"]["properties"])

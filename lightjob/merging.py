@@ -1,0 +1,147 @@
+import os
+import shutil
+import stat
+import subprocess
+from pathlib import Path
+
+from . import judge
+from .store import LightjobError
+
+IN_PROGRESS = ("rebase-apply", "rebase-merge", "MERGE_HEAD", "CHERRY_PICK_HEAD")
+OWN_IDENTITY = ["-c", "user.useConfigOnly=true"]
+
+
+def run_git(args, cwd):
+    return subprocess.run(["git", "--no-optional-locks", "-c", "core.quotePath=false", *args], cwd=cwd,
+                          stdin=subprocess.DEVNULL, capture_output=True)
+
+
+def output(proc):
+    return (proc.stdout + proc.stderr).decode("utf-8", errors="replace").strip()
+
+
+def read(args, cwd):
+    proc = run_git(args, cwd)
+    if proc.returncode != 0:
+        raise LightjobError(f"git {' '.join(args)} failed in {cwd}: {output(proc)}")
+    return proc.stdout.decode("utf-8", errors="replace").strip()
+
+
+def look(repo):
+    args = ["rev-parse", "HEAD"]
+    for name in IN_PROGRESS:
+        args += ["--git-path", name]
+    head, *paths = read(args, repo).splitlines()
+    status = run_git(["status", "--porcelain", "-z", "--untracked-files=all"], repo).stdout
+    entries = [entry for entry in status.decode("utf-8", errors="replace").split("\0") if entry]
+    for name, path in zip(IN_PROGRESS, paths):
+        if (Path(repo) / path).exists():
+            return head, f"a git operation is in progress in {repo}: {name} exists; finish or abort it first", []
+    if any(entry[0] not in " ?" for entry in entries):
+        return head, f"the index of {repo} differs from HEAD; commit or unstage those changes first", []
+    return head, None, [entry[3:] for entry in entries]
+
+
+def ignores_case(repo):
+    return run_git(["config", "--bool", "core.ignorecase"], repo).stdout.strip() == b"true"
+
+
+def split_dirty(dirty, touched, ignores):
+    key = str.casefold if dirty and ignores() else str
+    names = {key(path) for path in touched}
+    return [p for p in dirty if key(p) in names], [p for p in dirty if key(p) not in names]
+
+
+def conflict(repo, hit):
+    return f"local changes in {repo} touch paths the patches change: {', '.join(hit)}; commit or stash them first"
+
+
+def remove_tree(path):
+    for root, dirs, files in os.walk(path):
+        for name in dirs + files:
+            target = os.path.join(root, name)
+            if not os.path.islink(target):
+                os.chmod(target, stat.S_IMODE(os.lstat(target).st_mode) | stat.S_IWUSR)
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        return f"cannot remove {path}: {exc}"
+    return None
+
+
+def merge_delivery(job, delivery, spec_text, attempt):
+    gate = judge.parse_spec(spec_text)
+    env = judge.parse_env(spec_text)
+    commands = judge.parse_merge(spec_text) or gate.commands
+    repo = Path(job["repo"])
+    head, refusal, dirty = look(repo)
+    if refusal:
+        raise LightjobError(f"job_merge refused: {refusal}")
+    work = Path(attempt) / "work"
+    record = {"merged": False, "head": head, "base": head, "commands": [], "untested_local_changes": dirty,
+              "failed": None}
+    try:
+        tested(job, gate, env, commands, delivery, dirty, Path(attempt), record)
+    finally:
+        removal = remove_tree(work)
+        if removal:
+            record["cleanup"] = removal
+    return record
+
+
+def tested(job, gate, env, commands, delivery, dirty, attempt, record):
+    repo, head = Path(job["repo"]), record["base"]
+    patch_dir = attempt / "work" / "patches"
+    patch_dir.mkdir(parents=True)
+    patches, _ = judge.unpack_delivery(delivery["tar"], patch_dir)
+    clone = attempt / "work" / "clone"
+    judge.fresh_clone(str(repo), head, clone)
+    judge.prepare_siblings(job, gate, clone, False)
+    am = run_git([*judge.JUDGE_IDENTITY, "am", "-3", "--quiet", *[str(p) for p in patches]], clone)
+    if am.returncode != 0:
+        record["failed"] = f"the patches do not apply on HEAD {head}: {output(am)}"
+        return
+    log = read(["log", "--no-renames", "--name-only", "-z", "--format=%x01%T", f"{head}..HEAD"], clone)
+    tokens = [token.lstrip("\n") for token in log.split("\0")]
+    tree = next(token[1:] for token in tokens if token.startswith("\x01"))
+    touched = sorted({token for token in tokens if token and not token.startswith("\x01")})
+    hit, record["untested_local_changes"] = split_dirty(dirty, touched, lambda: ignores_case(repo))
+    if hit:
+        raise LightjobError(f"job_merge refused: {conflict(repo, hit)}")
+    for number, command in enumerate(commands, start=1):
+        result = judge.run_gate_command(command, clone, gate.timeout, attempt / "logs" / f"merge-{number}.log", env)
+        record["commands"].append(result)
+        if result["timed_out"]:
+            record["failed"] = f"merge command {number} timed out after {gate.timeout} s: {command}"
+            return
+        if result["exit_code"] != 0:
+            record["failed"] = f"merge command {number} exited {result['exit_code']}: {command}"
+            return
+    record["failed"] = apply_to_repo(repo, tree, touched, patches, record)
+
+
+def apply_to_repo(repo, tree, touched, patches, record):
+    head = record["base"]
+    moved, refusal, dirty = look(repo)
+    record["head"] = moved
+    if moved != head:
+        return f"HEAD of {repo} moved from {head} to {moved} while the merge commands ran"
+    if refusal:
+        return refusal
+    hit = split_dirty(dirty, touched, lambda: ignores_case(repo))[0]
+    if hit:
+        return conflict(repo, hit)
+    identity = run_git([*OWN_IDENTITY, "var", "GIT_COMMITTER_IDENT"], repo)
+    if identity.returncode != 0:
+        return f"no git identity in {repo}: {output(identity)}; set user.name and user.email"
+    am = run_git([*OWN_IDENTITY, "am", "-3", "--quiet", *[str(p) for p in patches]], repo)
+    if am.returncode != 0:
+        run_git(["am", "--abort"], repo)
+        return f"git am in {repo} failed: {output(am)}; the repository was restored"
+    new_head, applied = read(["rev-parse", "HEAD", "HEAD^{tree}"], repo).splitlines()
+    if applied != tree:
+        run_git(["reset", "--quiet", "--keep", head], repo)
+        return f"the tree of {repo} HEAD {applied} differs from the tested tree {tree}; the apply was undone"
+    record["head"] = new_head
+    record["merged"] = True
+    return None

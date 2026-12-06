@@ -5,7 +5,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import context, judge, lint
+from . import context, judge, lint, merging
 from .store import LightjobError, Store, read_json, sha256_bytes, sha256_file, write_atomic, write_json
 
 
@@ -398,9 +398,7 @@ class Lightjob:
         if job["payment"] is not None:
             raise LightjobError(f"job {job['id']} is already paid: {job['payment']}")
         delivery = self._latest_delivery(job)
-        passing = [v for v in job["verdicts"] if v["delivery"] == delivery["n"]
-                   and v["delivery_sha256"] == delivery["sha256"] and v["pass"]]
-        if not passing:
+        if not self._passing(job, delivery):
             raise LightjobError(
                 f"job {job['id']} has no passing verdict for its latest delivery {delivery['n']} "
                 f"({delivery['sha256']}); judge it and record a pass first"
@@ -414,6 +412,43 @@ class Lightjob:
         self.store.save_job(job)
         return payment
 
+
+    @staticmethod
+    def _passing(job, delivery):
+        return any(v["delivery"] == delivery["n"] and v["delivery_sha256"] == delivery["sha256"] and v["pass"]
+                   for v in job["verdicts"])
+
+    def merge(self, job_id):
+        job = self._open_job(job_id)
+        merges = job.get("merges", [])
+        done = [m for m in merges if m["merged"]]
+        if done:
+            raise LightjobError(f"job {job['id']} is already merged at HEAD {done[0]['head']}; a job is merged once")
+        delivery = self._latest_delivery(job)
+        n = delivery["n"]
+        if not self._passing(job, delivery):
+            raise LightjobError(f"job {job['id']} cannot be merged: its latest delivery {n} ({delivery['sha256']}) "
+                                "has no passing verdict; judge it and record a pass first")
+        tar_sha = sha256_file(delivery["tar"])
+        if tar_sha != delivery["sha256"]:
+            raise LightjobError(f"job {job['id']} cannot be merged: delivery {n} was altered: its tar hashes to "
+                                f"{tar_sha}, recorded {delivery['sha256']}")
+        number = delivery.get("version", 1)
+        spec = self.versions(job)[number - 1]
+        committed = self._committed_spec(job["repo"], spec["commit"], spec["rel"])
+        if sha256_bytes(committed) != spec["commit_sha256"]:
+            raise LightjobError(f"job {job['id']} cannot be merged: spec sha256 mismatch: {spec['rel']} at "
+                                f"{spec['commit']} is now {sha256_bytes(committed)}, the job was posted with "
+                                f"{spec['commit_sha256']}")
+        root = self.store.job_dir(job["id"]) / "merges"
+        root.mkdir(parents=True, exist_ok=True)
+        attempt = Path(tempfile.mkdtemp(prefix=f"{len(merges) + 1}-", dir=root))
+        result = merging.merge_delivery(job, delivery, committed.decode("utf-8", errors="replace"), attempt)
+        record = {"attempt": len(merges) + 1, "delivery": n, "delivery_sha256": delivery["sha256"],
+                  "spec_version": number, **result, "attempted": now()}
+        job["merges"] = [*merges, record]
+        self.store.save_job(job)
+        return {"job": job["id"], **record}
 
     def brief(self, job_id):
         job = self.store.load_job(str(job_id))
@@ -430,7 +465,8 @@ class Lightjob:
         patches = f"git format-patch {job['commit']}..HEAD"
         gate_brief = {"commands": gate.commands, "timeout": gate.timeout, "warm": gate.warm, "keep": gate.keep,
                       "siblings": gate.siblings, "comments_allowed": gate.comments_allowed, "fast": gate.fast,
-                      "mutants": "off" if gate.mutants is None else gate.mutants}
+                      "mutants": "off" if gate.mutants is None else gate.mutants,
+                      "merge": judge.parse_merge(text) or gate.commands}
         refs = context.parse_context(text)
         extra = {} if refs is None else {"context": context.context_items(job["repo"], job["commit"], refs)}
         if job.get("questions"):
@@ -536,6 +572,7 @@ class Lightjob:
         closed = job.get("closed")
         return {**self.summary(job), "job": job, "reports": reports,
                 "questions": self.question_rows(job), "versions": self.version_rows(job),
+                "merges": job.get("merges", []),
                 "last_fail_reason": fails[-1]["reason"] if fails else None,
                 "closed_reason": None if closed is None else closed["reason"]}
 

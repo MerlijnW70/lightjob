@@ -24,6 +24,12 @@ A spec may hold a fenced block `lightjob-evidence`, one item a line: `<path>: <w
 
 When the delivery's spec version has the block, `job_judge` adds a check `evidence`, whether or not the patches apply. It reads each listed file from the delivery's tar (exact case) and fails when one is missing, empty or over 20 MiB, naming it. Every listed file present becomes an open item of kind `evidence` with `file`, `text` (the line's description), the file's `sha256` and its absolute `path` in the job store. The MCP answer of `job_judge` lists them under `evidence` and returns each png, jpg or gif among them as image content. `job_verdict` refuses a pass when the `evidence` check failed, and refuses an accepting answer to an `evidence` item whose `why` is shorter than 20 characters or repeats the line's description.
 
+## Merge
+
+`job_merge(job)` brings a passed delivery into the repository, and proves first that the whole suite still passes on the repository as it is now. It is refused for a closed job, unless the latest delivery has a passing verdict tied to its sha256 and its tar still hashes to it; a paid job may be merged, a job merged once is refused with the merged `HEAD`. It also refuses, changing nothing, while a `rebase-apply`, `rebase-merge`, `MERGE_HEAD` or `CHERRY_PICK_HEAD` exists, while the index differs from `HEAD`, and while the working tree has changes (untracked files included) in a path the patches touch or create, compared case-insensitively when `core.ignorecase` is true.
+
+It clones the repository at its current `HEAD` into a fresh directory under the job store, applies only the delivery's `patches/` with `git am -3`, and runs the merge commands there, with the `sibling` lines, `timeout` and `lightjob-env` of the delivery's spec version (whose text is checked against its `commit_sha256`). The merge commands are those of an optional fenced block `lightjob-merge`, one command a line, else the gate's commands; `job_post` refuses an empty block and `job_brief` shows them as `gate.merge`. Only when the patches apply, every command exits 0, `HEAD` has not moved and the refusals above still do not hold does it apply the same patches to the repository with `git am -3` and the repository's own git identity; when the tree of the new `HEAD` differs from the tested one, the apply is undone. On any failure the repository keeps its branch, `HEAD` and `git status --porcelain` output, with no `rebase-apply` left. Every attempt is recorded on the job, and `job_status` lists them under `merges`: `merged`, the new `head`, the `base` it was tested on, each command's exit code, time, log and log sha256, `untested_local_changes` (changed paths the patches do not touch), and `failed`, naming what failed. The clone is removed afterwards, read-only files included; a removal that fails is reported as `cleanup`.
+
 ## Strict judge (`job_judge`)
 
 The spec file must hold two fenced blocks. `lightjob-scope` lists the paths a delivery may change, one glob per line. `lightjob-gate` lists the commands to run, one per line, all of which must exit 0. `job_judge`:
@@ -45,7 +51,7 @@ A fail needs a non-empty reason. A verdict always names the delivery sha256 it j
 
 ## Tools
 
-`job_post(spec, repo, commit, bounty, title)`, `job_deliver(job, dir)`, `job_judge(job)`, `job_verdict(job, pass, reason, answers)`, `job_pay(job)`, `job_status(job?)`, `job_question(job, text)`, `job_answer(job, question, text, spec?, commit?)`, `job_lint(spec, repo, commit)`. `job_status` with no job lists all jobs with their state, rounds and bounty. With a job, it gives the full history: deliveries, reports, verdicts and payment. Nothing else is in scope: no networking, no chain, no accounts.
+`job_post(spec, repo, commit, bounty, title)`, `job_deliver(job, dir)`, `job_judge(job)`, `job_verdict(job, pass, reason, answers)`, `job_pay(job)`, `job_status(job?)`, `job_question(job, text)`, `job_answer(job, question, text, spec?, commit?)`, `job_lint(spec, repo, commit)`, `job_merge(job)`. `job_status` with no job lists all jobs with their state, rounds and bounty. With a job, it gives the full history: deliveries, reports, verdicts and payment. Nothing else is in scope: no networking, no chain, no accounts.
 
 Errors come back as MCP tool results with `isError` true and a message saying what is wrong and what would fix it.
 

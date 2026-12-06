@@ -196,6 +196,14 @@ def parse_spec(text):
     return spec
 
 
+def parse_merge(text):
+    lines = fenced_block(text, "lightjob-merge")
+    if lines == []:
+        raise LightjobError("the ```lightjob-merge block holds no command; add one command per line, or remove the "
+                            "block to merge with the gate's commands")
+    return lines
+
+
 def parse_env(text):
     lines = fenced_block(text, "lightjob-env")
     env = {}

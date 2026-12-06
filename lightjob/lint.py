@@ -29,7 +29,7 @@ UNITTEST_VALUES = {"-s": "start", "--start-directory": "start", "-p": "pattern",
 
 
 def spec_faults(repo, commit, text):
-    checks = (judge.parse_spec, judge.check_brief, judge.parse_evidence,
+    checks = (judge.parse_spec, judge.check_brief, judge.parse_evidence, judge.parse_merge,
               lambda t: context.context_items(repo, commit, context.parse_context(t) or []))
     faults = []
     for check in checks:
