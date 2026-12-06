@@ -121,6 +121,4 @@ python -m unittest discover -s tests -q
 
 `tests/test_readme.py` checks that the tables and config examples above match the code.
 
-## License
-
-MIT, see `LICENSE`.
+lightjob is released under the MIT license; see `LICENSE`.
