@@ -1,6 +1,7 @@
 import argparse
 import base64
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -350,11 +351,24 @@ def serve(app, stdin, stdout):
             stdout.flush()
 
 
+def state_dir(explicit, environ):
+    if explicit:
+        return Path(explicit).absolute(), "--dir"
+    chosen = environ.get("LIGHTJOB_DIR")
+    if chosen:
+        return Path(chosen).absolute(), "LIGHTJOB_DIR"
+    return (Path.home() / ".lightjob").absolute(), "home"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="lightjob", description="A minimal MCP server for small build jobs.")
-    parser.add_argument("--dir", default=".lightjob", help="state directory (default ./.lightjob)")
+    parser.add_argument("--dir", default=None,
+                        help="state directory (default: $LIGHTJOB_DIR when set and not empty, else .lightjob in the home directory)")
     args = parser.parse_args(argv)
-    serve(Lightjob(args.dir), sys.stdin.buffer, sys.stdout.buffer)
+    root, source = state_dir(args.dir, os.environ)
+    sys.stderr.write(f"lightjob: state directory {root} (from {source})\n")
+    sys.stderr.flush()
+    serve(Lightjob(root), sys.stdin.buffer, sys.stdout.buffer)
 
 
 if __name__ == "__main__":
