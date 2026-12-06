@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import mutants, numbers
+from . import cargomutants, mutants, numbers
 from .store import LightjobError, sha256_file
 
 DEFAULT_TIMEOUT = 1800
@@ -117,6 +117,7 @@ class GateSpec:
     fast: list = field(default_factory=list)
     mutants: int = DEFAULT_MUTANTS
     mutants_budget: float = DEFAULT_BUDGET
+    mutants_args: list = field(default_factory=list)
     repeat: int = 0
     load: int = 0
 
@@ -133,8 +134,9 @@ def parse_spec(text):
     if gate is None:
         raise LightjobError("the spec has no ```lightjob-gate block; add one with one command per line")
     spec = GateSpec(scope=scope, commands=[])
+    budget_line = None
     for line in gate:
-        option = re.fullmatch(r"(timeout|warm|keep|sibling|comments|mutants|mutants-budget|fast|repeat|load)"
+        option = re.fullmatch(r"(timeout|warm|keep|sibling|comments|mutants|mutants-budget|mutants-args|fast|repeat|load)"
                               r":\s*(.*)", line)
         if option is None:
             spec.commands.append(line)
@@ -159,16 +161,21 @@ def parse_spec(text):
             if value == "off":
                 spec.mutants = None
                 continue
+            if value == "cargo":
+                spec.mutants = "cargo"
+                continue
             if re.fullmatch(r"[0-9]+", value) is None or not mutants.MIN_MUTANTS <= int(value) <= mutants.MAX_MUTANTS:
                 raise LightjobError(f"the gate line {line!r} must read mutants: <n> with n from "
-                                    f"{mutants.MIN_MUTANTS} to {mutants.MAX_MUTANTS}, or mutants: off")
+                                    f"{mutants.MIN_MUTANTS} to {mutants.MAX_MUTANTS}, or mutants: off, or mutants: cargo")
             spec.mutants = int(value)
         elif key == "mutants-budget":
+            budget_line = line
             budget = re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value)
-            if budget is None or not mutants.MIN_BUDGET <= float(value) <= mutants.MAX_BUDGET:
-                raise LightjobError(f"the gate line {line!r} must read mutants-budget: <s> with s from "
-                                    f"{mutants.MIN_BUDGET} to {mutants.MAX_BUDGET} seconds")
-            spec.mutants_budget = float(value)
+            spec.mutants_budget = -1.0 if budget is None else float(value)
+        elif key == "mutants-args":
+            if not value:
+                raise LightjobError(f"the gate line {line!r} must give the words to pass after mutants-args:")
+            spec.mutants_args.extend(value.split())
         elif key == "repeat":
             if re.fullmatch(r"[0-9]+", value) is None or not MIN_REPEAT <= int(value) <= MAX_REPEAT:
                 raise LightjobError(f"the gate line {line!r} must read repeat: <n> with n from {MIN_REPEAT} to "
@@ -198,6 +205,12 @@ def parse_spec(text):
                                   "commit": found.group("commit")})
     if not spec.commands:
         raise LightjobError("the ```lightjob-gate block holds no command; add at least one")
+    rules = cargomutants if spec.mutants == "cargo" else mutants
+    if budget_line is None and spec.mutants == "cargo":
+        spec.mutants_budget = cargomutants.DEFAULT_BUDGET
+    if budget_line is not None and not rules.MIN_BUDGET <= spec.mutants_budget <= rules.MAX_BUDGET:
+        raise LightjobError(f"the gate line {budget_line!r} must read mutants-budget: <s> with s from "
+                            f"{rules.MIN_BUDGET} to {rules.MAX_BUDGET} seconds")
     names = [s["name"] for s in spec.siblings]
     if len(set(names)) != len(names):
         raise LightjobError(f"the gate block names a sibling twice: {', '.join(names)}")
@@ -763,7 +776,9 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root, mut
         hits = shortcut_hits(diff)
         if not gate.comments_allowed:
             comments = comment_hits(diff)
-        if gate.mutants is not None:
+        if gate.mutants == "cargo":
+            checks["mutants"], mutant_items = cargomutants.cargo_check(clone, diff, gate, env, work, log_root)
+        elif gate.mutants is not None:
             checks["mutants"], mutant_items = mutants.mutation_check(clone, diff, gate, env, work, log_root,
                                                                      mutant_cache)
     else:
