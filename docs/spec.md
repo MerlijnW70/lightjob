@@ -51,7 +51,7 @@ A fail needs a non-empty reason. A verdict always names the delivery sha256 it j
 
 ## Tools
 
-`job_post(spec, repo, commit, bounty, title)`, `job_deliver(job, dir)`, `job_judge(job)`, `job_verdict(job, pass, reason, answers)`, `job_pay(job)`, `job_status(job?)`, `job_question(job, text)`, `job_answer(job, question, text, spec?, commit?)`, `job_lint(spec, repo, commit)`, `job_merge(job)`. `job_status` with no job lists all jobs with their state, rounds and bounty. With a job, it gives the full history: deliveries, reports, verdicts and payment. Nothing else is in scope: no networking, no chain, no accounts.
+`job_post(spec, repo, commit, bounty, title)`, `job_deliver(job, dir)`, `job_judge(job)`, `job_verdict(job, pass, reason, answers)`, `job_pay(job)`, `job_status(job?)`, `job_question(job, text)`, `job_answer(job, question, text, spec?, commit?)`, `job_lint(spec, repo, commit)`, `job_merge(job)`, `job_inspect(job, item? | diff?, file?)`. `job_inspect` with `item` gives an open item of the latest report whole, with the notes.md deviation line as delivered; with `diff` it gives the latest delivery's patches as `git format-patch` wrote them, the lines added and removed per file, cut at 64 KiB with `truncated` and the full `bytes`. `job_status` with no job lists all jobs with their state, rounds and bounty. With a job, it gives the full history: deliveries, reports, verdicts and payment. Nothing else is in scope: no networking, no chain, no accounts.
 
 Errors come back as MCP tool results with `isError` true and a message saying what is wrong and what would fix it.
 

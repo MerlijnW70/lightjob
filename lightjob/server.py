@@ -115,6 +115,23 @@ TOOLS = [
         },
     },
     {
+        "name": "job_inspect",
+        "description": "Read the whole of one open item of the job's latest report (item), or the unified diff of "
+                       "the latest delivery with the lines added and removed per file (diff, optionally limited to "
+                       "one file); give exactly one of item and diff.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job": JOB,
+                "item": {"type": "string", "description": "Open item id, such as item-2."},
+                "diff": {"type": "boolean", "description": "true: the delivery's diff."},
+                "file": {"type": "string", "description": "With diff: only this path."},
+            },
+            "required": ["job"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "job_gate",
         "description": "Run the job's gate in your clone: the fast gate when the spec has fast lines, else the full "
                        "gate; full=true always runs the full gate. Per command the exit code and seconds, and the "
@@ -274,6 +291,8 @@ def call_tool(app, name, args):
         return app.merge(args.get("job"))
     if name == "job_brief":
         return brief_answer(app.brief(args.get("job")))
+    if name == "job_inspect":
+        return app.inspect(args.get("job"), args.get("item"), args.get("diff"), args.get("file"))
     return app.status(args.get("job"))
 
 
@@ -281,7 +300,7 @@ def tool_result(app, params):
     name = params.get("name")
     args = params.get("arguments") or {}
     if name not in TOOL_NAMES:
-        return error_content(f"unknown tool {name!r}; tools/list gives the thirteen job_ tools")
+        return error_content(f"unknown tool {name!r}; tools/list gives the fourteen job_ tools")
     if not isinstance(args, dict):
         return error_content("arguments must be an object")
     allowed = set(TOOL_NAMES[name]["inputSchema"]["properties"])

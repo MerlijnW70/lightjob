@@ -5,7 +5,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import context, judge, lint, merging
+from . import context, inspecting, judge, lint, merging
 from .store import LightjobError, Store, read_json, sha256_bytes, sha256_file, write_atomic, write_json
 
 
@@ -519,6 +519,18 @@ class Lightjob:
             },
             "rounds": self.rounds(job),
         }
+
+    def inspect(self, job_id, item=None, diff=None, file=None):
+        job = self.store.load_job(str(job_id))
+        if item is not None and diff:
+            raise LightjobError("give item or diff, not both")
+        if item is None and not diff:
+            raise LightjobError("give item (an open item id such as item-2) or diff=true")
+        if item is not None:
+            if file is not None:
+                raise LightjobError("file goes with diff=true only")
+            return inspecting.inspect_item(self.store, job, _text(item, "item"))
+        return inspecting.inspect_diff(job, None if file is None else _text(file, "file"))
 
     def gate(self, job_id, directory, full=False):
         if not isinstance(full, bool):

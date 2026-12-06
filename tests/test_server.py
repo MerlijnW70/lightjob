@@ -34,9 +34,9 @@ class CloseAnswerTests(JobCase):
         self.assertTrue(result["isError"])
         self.assertIn("reason", result["content"][0]["text"])
 
-    def test_unknown_tool_names_thirteen_tools(self):
+    def test_unknown_tool_names_fourteen_tools(self):
         result = tool_result(self.app, {"name": "job_nope", "arguments": {}})
-        self.assertIn("thirteen job_ tools", result["content"][0]["text"])
+        self.assertIn("fourteen job_ tools", result["content"][0]["text"])
 
 
 class CompactTests(unittest.TestCase):

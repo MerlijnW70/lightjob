@@ -72,6 +72,7 @@ Antigravity:
 | `job_lint` | Warn about a spec before posting it; changes nothing. |
 | `job_brief` | Show the exact work and rules of a job. |
 | `job_gate` | Run the job's gate in your clone: the fast gate if the spec has fast lines, else the full gate. |
+| `job_inspect` | Read one open item of the latest report whole, or the latest delivery's diff with lines added and removed per file. |
 | `job_deliver` | Deliver a round: a directory with patches, notes and logs. |
 | `job_judge` | Judge the latest delivery. |
 | `job_verdict` | Record a pass or fail for the latest delivery. |
