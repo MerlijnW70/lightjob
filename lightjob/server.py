@@ -50,11 +50,16 @@ TOOLS = [
     },
     {
         "name": "job_deliver",
-        "description": "Deliver a round: a directory with patches/ (git format-patch output), notes.md and logs.",
+        "description": "Deliver a round: from your clone with notes (lightjob writes patches/, notes.md and "
+                       "gate.log), or a directory with patches/ (git format-patch output), notes.md and logs.",
         "inputSchema": {
             "type": "object",
-            "properties": {"job": JOB, "dir": {"type": "string", "description": "The delivery directory."}},
-            "required": ["job", "dir"],
+            "properties": {"job": JOB, "dir": {"type": "string", "description": "The delivery directory."},
+                           "clone": {"type": "string", "description": "Your clone, its work committed and "
+                                     "job_gate with full=true run at its HEAD; give notes with it."},
+                           "notes": {"type": "string", "description": "With clone: the text of notes.md, with a "
+                                     "## Deviations section."}},
+            "required": ["job"],
             "additionalProperties": False,
         },
     },
@@ -272,7 +277,7 @@ def call_tool(app, name, args):
     if name == "job_lint":
         return app.lint(args.get("spec"), args.get("repo"), args.get("commit"))
     if name == "job_deliver":
-        return app.deliver(args.get("job"), args.get("dir"))
+        return app.deliver(args.get("job"), args.get("dir"), args.get("clone"), args.get("notes"))
     if name == "job_judge":
         return judge_answer(app.judge(args.get("job")))
     if name == "job_verdict":

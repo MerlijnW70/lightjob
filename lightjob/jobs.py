@@ -1,3 +1,4 @@
+import re
 import shutil
 import subprocess
 import tarfile
@@ -27,6 +28,8 @@ SPEC_KEYS = ("path", "rel", "sha256", "commit_sha256")
 FINAL_MESSAGE = "Final message: the delivery sha256, the gate result, the deviations. Nothing else."
 GATE_TAIL = 30
 EVIDENCE_WHY = 20
+DIRTY_NAMES = 10
+DEVIATIONS = re.compile(r"(?m)^## Deviations[ \t]*\r?$")
 
 
 def now():
@@ -229,10 +232,69 @@ class Lightjob:
             raise LightjobError(f"job {job['id']} is closed: {job['closed']['reason']}")
         return job
 
-    def deliver(self, job_id, directory):
-        job = self._open_job(job_id)
-        if job["payment"] is not None:
-            raise LightjobError(f"job {job['id']} is paid and closed; post a new job for more work")
+    def deliver(self, job_id, directory=None, clone=None, notes=None):
+        if directory is not None and clone is not None:
+            raise LightjobError("give dir or clone with notes, not both")
+        if clone is not None:
+            return self.deliver_clone(job_id, clone, notes)
+        if notes is not None:
+            raise LightjobError("notes goes with clone; a dir delivery holds its own notes.md")
+        if directory is None:
+            raise LightjobError("give dir (the delivery directory) or clone (your git clone) with notes")
+        return self._deliver_dir(job_id, directory, {})
+
+    def deliver_clone(self, job_id, clone, notes):
+        job = self._unpaid_job(job_id)
+        path = self._clone(job, clone, "clone")
+        head = judge.git(["rev-parse", "HEAD"], cwd=path).stdout.strip()
+        if head == job["commit"]:
+            raise LightjobError(f"clone {path} has nothing committed: HEAD is the base commit {head}; "
+                                "commit your work, then deliver")
+        dirty = judge.git(["diff", "--name-only", "HEAD"], cwd=path).stdout.splitlines()
+        if dirty:
+            more = f" and {len(dirty) - DIRTY_NAMES} more" if len(dirty) > DIRTY_NAMES else ""
+            raise LightjobError(f"clone {path} has uncommitted changes to tracked files: "
+                                f"{', '.join(dirty[:DIRTY_NAMES])}{more}; commit or restore them, then deliver")
+        if not isinstance(notes, str) or not notes.strip():
+            raise LightjobError("notes is empty; give the text of notes.md: what was built, the gate result "
+                                "and a ## Deviations section")
+        if not DEVIATIONS.search(notes):
+            raise LightjobError("notes has no ## Deviations heading; add one, with none under it if there are none")
+        run = self.gate_run(job["id"], path, head)
+        if run is None:
+            raise LightjobError(f"no job_gate with full=true ran on clone {path} at its HEAD {head}; "
+                                f"call job_gate(job=\"{job['id']}\", dir=<your clone>, full=true), then deliver")
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "delivery"
+            judge.git(["format-patch", "--quiet", f"{job['commit']}..HEAD", "-o", str(out / "patches")], cwd=path)
+            write_atomic(out / "notes.md", notes.encode("utf-8"))
+            write_atomic(out / "gate.log", self.gate_log(run))
+            return self._deliver_dir(job["id"], str(out), {"clone": str(path), "head": head})
+
+    @staticmethod
+    def gate_log(run):
+        parts = []
+        for row in run["commands"]:
+            text = Path(row["log"]).read_bytes()
+            if text and not text.endswith(b"\n"):
+                text += b"\n"
+            parts.append(f"$ {row['command']}\n[exit code {row['exit_code']}]\n".encode("utf-8") + text)
+        return b"".join(parts)
+
+    def gate_run(self, job_id, clone, head):
+        root = self.store.job_dir(job_id) / "gates"
+        folders = [p for p in root.iterdir() if p.name.isdigit()] if root.is_dir() else []
+        for folder in sorted(folders, key=lambda p: int(p.name), reverse=True):
+            record = folder / "run.json"
+            if not record.is_file():
+                continue
+            run = read_json(record)
+            if run["clone"] == str(clone) and run["head"] == head:
+                return run
+        return None
+
+    def _deliver_dir(self, job_id, directory, extra):
+        job = self._unpaid_job(job_id)
         source = Path(_text(directory, "dir")).resolve()
         if not source.is_dir():
             raise LightjobError(f"dir {source} is not a directory; give the delivery directory")
@@ -254,7 +316,7 @@ class Lightjob:
         digest = sha256_file(tar_path)
         write_atomic(target / "delivery.sha256", f"{digest}  delivery.tar\n".encode("utf-8"))
         delivery = {"n": n, "sha256": digest, "tar": str(tar_path), "files": str(files),
-                    "source": str(source), "delivered": now(), "version": len(self.versions(job))}
+                    "source": str(source), "delivered": now(), "version": len(self.versions(job)), **extra}
         job["deliveries"].append(delivery)
         self.store.save_job(job)
         return {"job": job["id"], "delivery": delivery}
@@ -510,10 +572,23 @@ class Lightjob:
             **extra,
             "rules": list(RULES),
             "deliver": {
+                "clone": {
+                    "call": {"tool": "job_deliver", "arguments": {
+                        "job": job["id"], "clone": "<your clone>",
+                        "notes": "<notes.md: what was built, the gate result and a ## Deviations section>"}},
+                    "needs": "your work committed, no uncommitted change to a tracked file, and job_gate with "
+                             "full=true run on the clone at its HEAD",
+                    "writes": {"patches/": patches, "notes.md": "notes",
+                               "gate.log": "the logs of that job_gate run"},
+                },
                 "directory": directory,
                 "patches": patches,
                 "call": {"tool": "job_deliver", "arguments": {"job": job["id"], "dir": "<the delivery directory>"}},
-                "text": f"Build on commit {job['commit']}. Make a directory holding patches/ from {patches}, "
+                "text": f"Build on commit {job['commit']}. Deliver from your clone: commit your work, call "
+                        f"job_gate(job=\"{job['id']}\", dir=<your clone>, full=true) at that HEAD, then call "
+                        f"job_deliver(job=\"{job['id']}\", clone=<your clone>, notes=<notes.md text with a "
+                        f"## Deviations section>); lightjob writes patches/ from {patches}, notes.md and gate.log. "
+                        f"Or make a directory holding patches/ from {patches}, "
                         f"{files}, "
                         f"then call job_deliver(job=\"{job['id']}\", dir=<that directory>). {FINAL_MESSAGE}",
             },
@@ -539,23 +614,49 @@ class Lightjob:
         committed = self._committed_spec(job["repo"], job["commit"], job["spec"]["rel"])
         text = committed.decode("utf-8", errors="replace")
         gate, env = judge.parse_spec(text), judge.parse_env(text)
-        clone = Path(_text(directory, "dir")).resolve()
+        clone = self._clone(job, directory, "dir")
+        speed = "fast" if gate.fast and not full else "full"
+        commands = gate.fast if speed == "fast" else gate.commands
+        if not full:
+            with tempfile.TemporaryDirectory() as logs:
+                return {"gate": speed, "commands": self._run_gate(commands, clone, gate.timeout, Path(logs), env)[0]}
+        head = judge.git(["rev-parse", "HEAD"], cwd=clone).stdout.strip()
+        started = now()
+        folder = self._gate_folder(job["id"])
+        rows, results = self._run_gate(commands, clone, gate.timeout, folder, env)
+        write_json(folder / "run.json", {
+            "clone": str(clone), "head": head, "time": started,
+            "commands": [{"command": r["command"], "exit_code": r["exit_code"], "seconds": r["seconds"],
+                          "log": r["log"]} for r in results]})
+        return {"gate": speed, "commands": rows}
+
+    @staticmethod
+    def _run_gate(commands, clone, timeout, logs, env):
+        rows, results = [], []
+        for number, command in enumerate(commands):
+            result = judge.run_gate_command(command, clone, timeout, logs / f"{number}.log", env)
+            row = [result["exit_code"], result["seconds"]]
+            if result["exit_code"] != 0:
+                lines = Path(result["log"]).read_text(encoding="utf-8", errors="replace").splitlines()
+                row.append("\n".join(lines[-GATE_TAIL:]))
+            rows.append(row)
+            results.append(result)
+        return rows, results
+
+    def _gate_folder(self, job_id):
+        root = self.store.job_dir(job_id) / "gates"
+        names = [int(p.name) for p in root.iterdir() if p.name.isdigit()] if root.is_dir() else []
+        return root / str(1 + max(names, default=0))
+
+    @staticmethod
+    def _clone(job, directory, name):
+        clone = Path(_text(directory, name)).resolve()
         known = judge.is_clone(clone) and judge.git(["cat-file", "-e", job["commit"] + "^{commit}"], cwd=clone,
                                                     check=False).returncode == 0
         if not known:
-            raise LightjobError(f"dir {clone} is not a git clone of the job's repository {job['repo']}; "
+            raise LightjobError(f"{name} {clone} is not a git clone of the job's repository {job['repo']}; "
                                 "give the path of your clone")
-        speed = "fast" if gate.fast and not full else "full"
-        rows = []
-        with tempfile.TemporaryDirectory() as logs:
-            for number, command in enumerate(gate.fast if speed == "fast" else gate.commands):
-                result = judge.run_gate_command(command, clone, gate.timeout, Path(logs) / f"{number}.log", env)
-                row = [result["exit_code"], result["seconds"]]
-                if result["exit_code"] != 0:
-                    lines = Path(result["log"]).read_text(encoding="utf-8", errors="replace").splitlines()
-                    row.append("\n".join(lines[-GATE_TAIL:]))
-                rows.append(row)
-        return {"gate": speed, "commands": rows}
+        return clone
 
     @staticmethod
     def question_rows(job):

@@ -7,7 +7,7 @@ lightjob is a minimal MCP server that turns a written spec into a job. A coding 
 1. `job_post` pins a spec file at a commit with a bounty.
 2. `job_brief` shows the worker the requirements, scope, gate and rules.
 3. `job_gate` runs the gate in the worker's clone.
-4. `job_deliver` hands in patches, notes and logs as a round.
+4. `job_deliver` hands in patches, notes and logs as a round, straight from the worker's clone or from a directory.
 5. `job_judge` applies the latest delivery, checks scope, gate, shortcuts and comments, and reads the deviations.
 6. `job_verdict` records a pass or fail.
 7. `job_pay` writes the payment to the ledger once the delivery has passed.
@@ -73,7 +73,7 @@ Antigravity:
 | `job_brief` | Show the exact work and rules of a job. |
 | `job_gate` | Run the job's gate in your clone: the fast gate if the spec has fast lines, else the full gate. |
 | `job_inspect` | Read one open item of the latest report whole, or the latest delivery's diff with lines added and removed per file. |
-| `job_deliver` | Deliver a round: a directory with patches, notes and logs. |
+| `job_deliver` | Deliver a round: from a clone with `notes` (lightjob writes patches, notes and the last full gate's logs), or a directory with patches, notes and logs. |
 | `job_judge` | Judge the latest delivery. |
 | `job_verdict` | Record a pass or fail for the latest delivery. |
 | `job_pay` | Write a payment to the ledger for a job whose latest delivery passed. |
