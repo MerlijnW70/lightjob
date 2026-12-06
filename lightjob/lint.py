@@ -24,6 +24,19 @@ RUST_TEST = judge.glob_regex("**/tests/*.rs")
 SEPARATORS = ("&&", ";")
 CARGO_NONE = ("--lib", "--bins", "--doc")
 CARGO_ALL = ("--tests", "--all-targets")
+JS_SUFFIXES = (".test.js", ".spec.js")
+NAME_JOIN = re.compile(r"[A-Za-z0-9]_[A-Za-z0-9]")
+NAME_CASE = re.compile(r"[a-z][A-Z]")
+ENUM_PREFIX = re.compile(r"[^_]{3,}_")
+RUST_CHAR = re.compile(r"'(?:\\.[^'\n]{0,8}|[^'\\\n])'")
+STRING_LITERAL = re.compile(r"[rbfuRBFU]{0,2}(\"\"\"|'''|\"|'|`)[^\"'`]*\1")
+NUMBER_LITERAL = re.compile(r"-?(?:[0-9][0-9_]*(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?[a-z0-9]*")
+ASSERT_CALL = re.compile(r"(?<![\w$])(?:assertEqual|assert_eq!|assert\.equal|assert\.deepEqual|assert\.strictEqual)\s*\("
+                         r"|\.(?:toEqual|toBe)\s*\(")
+PY_TEST = re.compile(r"^([ \t]*)(?:async[ \t]+)?def[ \t]+test\w*", re.M)
+TRIPLE = ('"""', "'''")
+QUOTES = ('"', "'", "`") + TRIPLE
+JS_TEST = re.compile(r"(?<![\w.$])(?:test|it)\s*\(")
 UNITTEST_VALUES = {"-s": "start", "--start-directory": "start", "-p": "pattern", "--pattern": "pattern",
                    "-t": "top", "--top-level-directory": "top", "-k": "k", "--durations": "durations"}
 
@@ -257,13 +270,33 @@ def unittest_runs(tokens, path):
 def is_test_file(path):
     parts = path.split("/")
     python = fnmatch.fnmatchcase(parts[-1], "test_*.py") and "tests" in parts[:-1]
-    return python or RUST_TEST.match(path) is not None
+    script = parts[-1].endswith(JS_SUFFIXES) or parts[-1].endswith(".js") and bool({"test", "tests"} & set(parts[:-1]))
+    return python or script or RUST_TEST.match(path) is not None
+
+
+def node_runs(tokens, path):
+    names = [PurePosixPath(token.replace("\\", "/")).stem for token in tokens]
+    if "npm" in names:
+        after = [token for token in tokens[names.index("npm") + 1:] if not token.startswith("-")]
+        return after[:1] in (["test"], ["t"]) or after[:2] == ["run", "test"]
+    if "node" not in names or "--test" not in tokens:
+        return False
+    targets = [token.replace("\\", "/").removeprefix("./").rstrip("/")
+               for token in tokens[names.index("node") + 1:] if not token.startswith("-")]
+    return not targets or any(path == target or path.startswith(target + "/") or fnmatch.fnmatchcase(path, target)
+                              for target in targets)
 
 
 def runs(commands, path):
     for command in commands:
         for tokens in subcommands(command):
-            if cargo_runs(tokens, PurePosixPath(path).stem) if path.endswith(".rs") else unittest_runs(tokens, path):
+            if path.endswith(".js"):
+                ran = node_runs(tokens, path)
+            elif path.endswith(".rs"):
+                ran = cargo_runs(tokens, PurePosixPath(path).stem)
+            else:
+                ran = unittest_runs(tokens, path)
+            if ran:
                 return True
     return False
 
@@ -285,29 +318,204 @@ def untested_warnings(tree, rows, scope, commands):
 
 
 def is_name(name, files):
-    shaped = "::" in name or "_" in name or (any(c.islower() for c in name) and any(c.isupper() for c in name))
+    shaped = "::" in name or NAME_JOIN.search(name) is not None or NAME_CASE.search(name) is not None
     return shaped and len(name) >= 4 and "/" not in name and " " not in name and name not in files
 
 
-def outside_warnings(tree, rows, scope, rel):
+def spec_names(tree, rows):
     first = {}
     for number, line, fenced in rows:
         for name in CODE_SPAN.findall(line):
             if not fenced and is_name(name, tree.names):
                 first.setdefault(name, number)
-    if not first:
-        return []
-    paths = [p for p in tree.paths
-             if p != rel and not p.startswith("docs/") and not any(r.match(p) for r in scope)]
-    texts = tree.read(paths)
+    return first
+
+
+def context_names(text):
+    names = set()
+    for ref in context.parse_context(text) or []:
+        symbol = ref.partition("#")[2]
+        names |= {symbol, re.split(r"\.|::", symbol)[-1]} if symbol else set()
+    return names
+
+
+def mask(text, lang):
+    out = list(text)
+    comment = "#" if lang == "py" else "//"
+    i = 0
+    while i < len(text):
+        if text.startswith(comment, i):
+            end = text.find("\n", i)
+            end = len(text) if end < 0 else end
+            out[i:end] = " " * (end - i)
+            i = end
+            continue
+        quote = text[i:i + 3] if lang == "py" and text[i:i + 3] in TRIPLE else text[i]
+        if lang == "rs" and quote == "'" and RUST_CHAR.match(text, i) is None:
+            quote = ""
+        if quote in QUOTES:
+            stop = string_end(text, i + len(quote), quote)
+            for j in range(i + len(quote), stop):
+                out[j] = "\n" if text[j] == "\n" else "s"
+            i = stop + (len(quote) if text.startswith(quote, stop) else 0)
+            continue
+        i += 1
+    return "".join(out)
+
+
+def string_end(text, i, quote):
+    while i < len(text) and not text.startswith(quote, i):
+        if text[i] == "\n" and quote in "'\"":
+            return i
+        i += 2 if text[i] == "\\" else 1
+    return min(i, len(text))
+
+
+def closing(masked, i):
+    depth = 0
+    for j in range(i, len(masked)):
+        if masked[j] in "([{":
+            depth += 1
+        elif masked[j] in ")]}":
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(masked) - 1
+
+
+def split_args(masked):
+    args = []
+    depth = 0
+    start = 0
+    for j, char in enumerate(masked):
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            args.append(masked[start:j])
+            start = j + 1
+    return args + [masked[start:]]
+
+
+def is_literal(arg):
+    arg = arg.strip().removeprefix("&").removeprefix("vec!")
+    if not arg:
+        return False
+    if arg[0] in "[{(":
+        whole = closing(arg, 0) == len(arg) - 1
+        return whole and (arg[0] != "(" or len(split_args(arg[1:-1])) > 1)
+    return STRING_LITERAL.fullmatch(arg) is not None or NUMBER_LITERAL.fullmatch(arg) is not None
+
+
+def asserts_literal(masked):
+    for found in ASSERT_CALL.finditer(masked):
+        paren = found.end() - 1
+        if any(is_literal(arg) for arg in split_args(masked[paren + 1:closing(masked, paren)])):
+            return True
+    return False
+
+
+def test_spans(masked, lang):
+    if lang == "py":
+        spans = []
+        for found in PY_TEST.finditer(masked):
+            indent = len(found.group(1))
+            end = len(masked)
+            for line in re.finditer(r"\n([ \t]*)(\S)", masked[found.end():]):
+                if len(line.group(1)) <= indent:
+                    end = found.end() + line.start()
+                    break
+            spans.append((found.start(), end))
+        return spans
+    if lang == "rs":
+        spans = []
+        for found in re.finditer(r"#\[test\]", masked):
+            body = masked.find("{", found.end())
+            spans.append((found.start(), len(masked) if body < 0 else closing(masked, body) + 1))
+        return spans
+    return [(found.start(), closing(masked, found.end() - 1) + 1) for found in JS_TEST.finditer(masked)]
+
+
+def pinning_bodies(text, path):
+    lang = PurePosixPath(path).suffix[1:]
+    masked = mask(text, lang)
+    return [text[start:end] for start, end in test_spans(masked, lang) if asserts_literal(masked[start:end])]
+
+
+def named_in_items(items, path):
+    pattern = re.compile(r"(?<![\w/.])" + re.escape(path) + r"(?![\w/])")
+    return any(pattern.search(item["text"]) for item in items)
+
+
+def code_warnings(code, name, number, files, scope, hint):
     found = []
-    for name, number in first.items():
+    for inside, advice in ((False, "add it to the scope"), (True, "allow that test to change in the requirements")):
+        group = [path for path in files if any(r.match(path) for r in scope) == inside]
+        if group:
+            found.append(warning(code, number, name, f"{hint}; {advice}", files=group[:FILE_CAP]))
+    return found
+
+
+def pinned_warnings(tree, names, scope, commands, items, read):
+    tests = [path for path in tree.paths if is_test_file(path) and runs(commands, path)
+             and not named_in_items(items, path)]
+    texts = tree.read(tests)
+    bodies = {path: pinning_bodies(text, path) for path, text in texts.items()}
+    found = []
+    for name, number in names.items():
+        if name in read:
+            continue
         pattern = word(name)
-        files = [path for path in paths if name in texts.get(path, "") and pattern.search(texts[path])]
-        if files:
-            found.append(warning("outside", number, name,
-                                 f"{name} is used outside the scope; add those files to the scope, or say in the "
-                                 "spec why they need no change", files=files[:FILE_CAP]))
+        files = [path for path, chunks in bodies.items() if any(pattern.search(chunk) for chunk in chunks)]
+        found += code_warnings("pinned", name, number, files, scope,
+                               f"{name} is compared to a literal in a test the gate runs")
+    return found
+
+
+def bracket_groups(masked):
+    groups = []
+    stack = []
+    for at, char in enumerate(masked):
+        if char == "[":
+            stack.append(at)
+        elif char == "]" and stack:
+            groups.append((stack.pop(), at + 1))
+    return groups
+
+
+def listing_groups(text, path):
+    masked = mask(text, PurePosixPath(path).suffix[1:])
+    return text.split("\n") + [text[start:end] for start, end in bracket_groups(masked)]
+
+
+def enumeration_warnings(tree, names, scope, rel, items):
+    paths = [path for path in tree.paths if path != rel and not path.startswith("docs/")]
+    texts = tree.read(paths)
+    known = {}
+
+    def occurs(name):
+        if name not in known:
+            pattern = word(name)
+            known[name] = any(name in text and pattern.search(text) for text in texts.values())
+        return known[name]
+
+    tests = [path for path in texts if is_test_file(path) and not named_in_items(items, path)]
+    groups = {}
+    found = []
+    for name, number in names.items():
+        prefix = ENUM_PREFIX.match(name)
+        if prefix is None or occurs(name):
+            continue
+        sibling = re.compile(r"(?<!\w)" + re.escape(prefix.group(0)) + r"\w+")
+        files = []
+        for path in tests:
+            if path not in groups:
+                groups[path] = listing_groups(texts[path], path)
+            if any(len(set(sibling.findall(group))) >= 3 for group in groups[path]):
+                files.append(path)
+        found += code_warnings("enumeration", name, number, files, scope,
+                               f"{name} is new, and a test lists the {prefix.group(0)} names one by one")
     return found
 
 
@@ -330,5 +538,9 @@ def warnings(tree, rel, data):
         commands = None
     if commands is not None:
         found += untested_warnings(tree, rows, scope, commands)
-    found += outside_warnings(tree, rows, scope, rel)
+    names = spec_names(tree, rows)
+    if commands is not None:
+        found += pinned_warnings(tree, names, scope, commands, items, context_names(text))
+    if names:
+        found += enumeration_warnings(tree, names, scope, rel, items)
     return sorted(found, key=lambda item: item["line"])

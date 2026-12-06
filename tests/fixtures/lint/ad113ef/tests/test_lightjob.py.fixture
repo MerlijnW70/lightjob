@@ -1,0 +1,26 @@
+class McpTests(unittest.TestCase):
+    def test_initialize_list_and_call_over_stdio(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state:
+            proc = subprocess.Popen([sys.executable, "-m", "lightjob", "--dir", state], cwd=ROOT,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                def send(message):
+                    proc.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+                    proc.stdin.flush()
+
+                def ask(message):
+                    send(message)
+                    return json.loads(proc.stdout.readline())
+
+                init = ask({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                       "clientInfo": {"name": "test", "version": "0"}}})
+                self.assertEqual(init["id"], 1)
+                self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
+                self.assertIn("tools", init["result"]["capabilities"])
+                send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                listed = ask({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+                names = sorted(t["name"] for t in listed["result"]["tools"])
+                self.assertEqual(names, ["job_answer", "job_brief", "job_close", "job_deliver", "job_gate", "job_judge",
+                                         "job_lint", "job_merge", "job_pay", "job_post", "job_question", "job_status",
+                                         "job_verdict"])

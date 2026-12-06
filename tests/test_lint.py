@@ -327,46 +327,314 @@ class UntestedTests(LintCase):
         self.assertTrue(lint.runs(["true", "python -m unittest"], "tests/test_a.py"))
 
 
-class OutsideTests(LintCase):
-    def outside(self, line):
-        return self.run_lint(lint_spec(extra=(line,)), "outside")
+NAMES_GATE = ("python -m unittest discover -s tests -q", "cargo test", "node --test")
+NAMES_FILES = {
+    SPEC: lint_spec(gate=NAMES_GATE).encode(),
+    "src/tools.py": b"def tool_alpha(): pass\ndef tool_beta(): pass\ndef tool_gamma(): pass\nwalk_more = WalkDir = 1\n",
+    "src/view.js": b"import { sampleField } from './physics.js';\n",
+    "tests/test_tools.py": (b"import unittest\n\n\nclass T(unittest.TestCase):\n"
+                            b"    def test_list(self):\n"
+                            b"        self.assertEqual(names(), [\"tool_alpha\", \"tool_beta\",\n"
+                            b"                                   \"tool_gamma\"])\n\n"
+                            b"    def test_calls(self):\n        tool_delta()\n        self.assertTrue(WalkDir)\n\n"
+                            b"    def test_dict(self):\n        self.assertEqual(walk_more(), {\"a\": 1})\n\n\n"
+                            b"def helper():\n    self.assertEqual(walk_less(), 1)\n"),
+    "tests/test_named.py": b"def test_x(self):\n    self.assertEqual(named_only(), 1)\n",
+    "tests/test_unrun.py": b"def test_x(self):\n    self.assertEqual(unrun_name(), 1)\n",
+    "server/tests/law.rs": (b"#[test]\nfn pins() {\n    assert_eq!(rust_law(), vec![1, 2]);\n}\n\n"
+                            b"#[test]\nfn calls() {\n    rust_call();\n    assert!(true);\n}\n"),
+    "test/orbit.test.js": (b"test('orbit', () => {\n  expect(predictOrbit(1)).toEqual([1, 2]);\n});\n"
+                           b"it('field', () => {\n  sampleField(2);\n});\n"),
+    "tools/listing.txt": b"rust_law rust_call named_only unrun_name walk_less tool_delta predictOrbit\n",
+}
 
-    def test_grit_case_a_constant_used_in_a_test_outside_the_scope(self):
-        found = self.outside("Raise `MAX_DEPTH` to 4.")
-        self.assertEqual(found, [{"code": "outside", "line": 16, "text": "MAX_DEPTH",
-                                  "hint": "MAX_DEPTH is used outside the scope; add those files to the scope, or "
-                                          "say in the spec why they need no change",
-                                  "files": ["tests/test_café.py"]}])
 
-    def test_shapes_of_names(self):
-        self.assertEqual([w["files"] for w in self.outside("`WalkDir` `crate::walk`")],
-                         [["tools/walk.py"], ["tools/walk.py"]])
-        for line in ("`min_depth`", "`Max_Depth`", "`walkdir`", "`WALKDIR`", "`my_file.txt`", "`a_b`",
-                     "`x/y_z`", "`a_b c`", "`Many_Nam`", "`walk.py`"):
-            with self.subTest(line=line):
-                self.assertEqual(self.outside(line), [])
+class NamesCase(LintCase):
+    def setUp(self):
+        super().setUp()
+        self.repo, self.commit = cached(("lint", "names"), lambda folder: make_repo(folder, NAMES_FILES))[1]
+        self.tree = CountingTree(self.repo, self.commit)
+        self.addCleanup(self.tree.close)
 
-    def test_names_in_scope_docs_the_spec_or_fences_are_not_warned(self):
-        self.assertEqual(self.run_lint(lint_spec(extra=("```text", "`WalkDir`", "```")), "outside"), [])
-        self.assertEqual(self.run_lint(lint_spec(scope=("src/**", "tests/**"), extra=("`MAX_DEPTH`",)), "outside"),
+    def codes(self, *lines, code, scope=("src/**",), requirements=("R1: answer() returns 42.",), gate=NAMES_GATE):
+        text = lint_spec(requirements, gate=gate, scope=scope, extra=lines)
+        return [(w["text"], w["files"]) for w in self.run_lint(text, code)]
+
+
+class PinnedTests(NamesCase):
+    def test_a_name_compared_to_a_literal_in_a_test_is_pinned(self):
+        found = self.run_lint(lint_spec(gate=NAMES_GATE, extra=("Change `tool_alpha`.",)), "pinned")
+        self.assertEqual(found, [{"code": "pinned", "line": 17, "text": "tool_alpha",
+                                  "hint": "tool_alpha is compared to a literal in a test the gate runs; add it to the "
+                                          "scope", "files": ["tests/test_tools.py"]}])
+
+    def test_inside_the_scope_the_hint_asks_for_the_requirements(self):
+        found = self.run_lint(lint_spec(gate=NAMES_GATE, scope=("src/**", "tests/test_tools.py"),
+                                        extra=("`walk_more`",)), "pinned")
+        self.assertEqual([w["hint"] for w in found],
+                         ["walk_more is compared to a literal in a test the gate runs; allow that test to change in "
+                          "the requirements"])
+
+    def test_the_hint_follows_the_scope_of_the_file(self):
+        found = self.run_lint(lint_spec(gate=NAMES_GATE, scope=("src/**", "server/**"),
+                                        extra=("`rust_law`", "`tool_beta`")), "pinned")
+        self.assertEqual([(w["text"], w["hint"][-21:]) for w in found],
+                         [("rust_law", "e in the requirements"), ("tool_beta", "; add it to the scope")])
+
+    def test_each_language_pins(self):
+        self.assertEqual(self.codes("`rust_law` `predictOrbit` `walk_more`", code="pinned"),
+                         [("rust_law", ["server/tests/law.rs"]), ("predictOrbit", ["test/orbit.test.js"]),
+                          ("walk_more", ["tests/test_tools.py"])])
+
+    def test_calls_without_a_literal_assertion_are_not_pinned(self):
+        self.assertEqual(self.codes("`rust_call` `sampleField` `tool_delta` `walk_less` `WalkDir`", code="pinned"),
                          [])
-        self.assertEqual(self.run_lint(lint_spec(scope=("tools/**",), extra=("`WalkDir`",)), "outside"), [])
 
-    def test_the_spec_file_itself_is_not_searched(self):
-        found = lint.warnings(self.tree, "tools/walk.py", lint_spec(extra=("`WalkDir`",)).encode())
-        self.assertEqual([w for w in found if w["code"] == "outside"], [])
+    def test_tests_the_gate_does_not_run_or_the_requirements_name_are_not_pinned(self):
+        self.assertEqual(self.codes("`unrun_name`", code="pinned", gate=("python -m unittest discover -s tests",)),
+                         [("unrun_name", ["tests/test_unrun.py"])])
+        self.assertEqual(self.codes("`unrun_name`", code="pinned", gate=("python -m unittest tests.test_tools",)), [])
+        self.assertEqual(self.codes("`named_only`", code="pinned"), [("named_only", ["tests/test_named.py"])])
+        self.assertEqual(self.codes("`named_only`", code="pinned",
+                                    requirements=("R1: tests/test_named.py may change.",)), [])
 
-    def test_up_to_five_files_and_one_warning_a_name(self):
-        found = self.outside("`Many_Name` and `Many_Name`")
-        self.assertEqual(found[0]["files"], [f"tools/many/f{n}.py" for n in range(1, 6)])
-        self.assertEqual(len(found), 1)
+    def test_a_context_name_is_read_and_never_pinned(self):
+        context = ("```lightjob-context", "src/tools.py#tool_alpha", "```", "`tool_alpha` `tool_beta`")
+        self.assertEqual(self.codes(*context, code="pinned"), [("tool_beta", ["tests/test_tools.py"])])
 
-    def test_big_and_binary_blobs_are_skipped(self):
-        for name in ("Only_Big", "Only_Bin", "Late_Nul", "Edge_Size"):
+    def test_a_fenced_name_or_an_invalid_gate_gives_nothing(self):
+        self.assertEqual(self.codes("```text", "`tool_alpha`", "```", code="pinned"), [])
+        self.assertEqual(self.codes("`tool_alpha`", code="pinned", gate=("timeout: x", "node --test")), [])
+
+    def test_context_names(self):
+        text = lint_spec(extra=("```lightjob-context", "a/b.py#Lightjob.post", "a/c.rs#grit::step", "a/d.py:1-3",
+                                "a/e.py#plain", "```"))
+        self.assertEqual(lint.context_names(text), {"Lightjob.post", "post", "grit::step", "step", "plain"})
+        self.assertEqual(lint.context_names("no block"), set())
+
+
+class EnumerationTests(NamesCase):
+    def test_a_new_name_beside_a_listing_is_warned(self):
+        found = self.run_lint(lint_spec(gate=NAMES_GATE, extra=("Add `tool_omega`.",)), "enumeration")
+        self.assertEqual(found, [{"code": "enumeration", "line": 17, "text": "tool_omega",
+                                  "hint": "tool_omega is new, and a test lists the tool_ names one by one; add it to "
+                                          "the scope", "files": ["tests/test_tools.py"]}])
+        found = self.run_lint(lint_spec(gate=NAMES_GATE, scope=("tests/**",), extra=("`tool_omega`",)),
+                              "enumeration")
+        self.assertTrue(found[0]["hint"].endswith("; allow that test to change in the requirements"))
+
+    def test_existing_names_short_prefixes_and_small_listings_are_not_warned(self):
+        for line in ("`tool_beta`", "`too_new`", "`toolNew`", "`walk_new`", "`rust_new`"):
+            with self.subTest(line=line):
+                self.assertEqual(self.codes(line, code="enumeration"), [])
+
+    def test_a_name_only_in_docs_or_the_spec_is_new(self):
+        repo, commit = make_repo(self.folder, {"docs/other.md": b"tool_omega\n", "a/tests/test_t.py":
+                                               b"x = (tool_a,\n     tool_b, tool_c)\ny = [tool_a, tool_b,\n tool_c]\n"})
+        tree = lint.Tree(repo, commit)
+        self.addCleanup(tree.close)
+        found = lint.warnings(tree, SPEC, lint_spec(extra=("`tool_omega`",)).encode())
+        self.assertEqual([(w["code"], w["files"]) for w in found if w["code"] == "enumeration"],
+                         [("enumeration", ["a/tests/test_t.py"])])
+
+    def test_the_spec_file_itself_does_not_make_a_name_known(self):
+        text = lint_spec(extra=("`tool_omega`",))
+        repo, commit = make_repo(self.folder, {"notes/spec.md": text.encode(),
+                                               "tests/test_t.py": b"tool_a, tool_b, tool_c\n"})
+        tree = lint.Tree(repo, commit)
+        self.addCleanup(tree.close)
+        found = lint.warnings(tree, "notes/spec.md", text.encode())
+        self.assertEqual([w["files"] for w in found if w["code"] == "enumeration"], [["tests/test_t.py"]])
+
+    def test_names_must_be_distinct_and_the_prefix_three_characters(self):
+        repo, commit = make_repo(self.folder, {"tests/test_t.py": b"tool_a tool_a tool_b\nto_a to_b to_c\n"
+                                                                  b"abc_a abc_b abc_c\n"})
+        tree = lint.Tree(repo, commit)
+        self.addCleanup(tree.close)
+        found = lint.warnings(tree, SPEC, lint_spec(extra=("`tool_omega` `to_omega` `abc_omega`",)).encode())
+        self.assertEqual([w["text"] for w in found if w["code"] == "enumeration"], ["abc_omega"])
+
+    def test_a_test_named_in_the_requirements_is_not_warned(self):
+        self.assertEqual(self.codes("`tool_omega`", code="enumeration",
+                                    requirements=("R1: tests/test_tools.py lists it.",)), [])
+
+    def test_bracket_groups(self):
+        self.assertEqual(lint.bracket_groups("a[b[c]d]]e["), [(3, 6), (1, 8)])
+
+    def test_listing_groups(self):
+        self.assertEqual(lint.listing_groups("a = ['[x', y]\nz", "t.py"), ["a = ['[x', y]", "z", "['[x', y]"])
+
+
+class NameTests(LintCase):
+    def test_is_name(self):
+        cases = [("a::b", True), ("aBcd", True), ("sampleField", True), ("WalkDir", True), ("a_bc", True),
+                 ("job_close", True), ("x_1y", True), ("aBc", False), ("Error", False), ("HEAD", False),
+                 ("JSON", False), ("README.md", False), ("_abc", False), ("abc_", False), ("a__b", False),
+                 ("ABcd", False), ("x/y_z", False), ("a_b c", False), ("walkdir", False), ("WALK", False),
+                 ("1_23", True)]
+        for name, expected in cases:
             with self.subTest(name=name):
-                files = [w["files"] for w in self.outside(f"`{name}`")]
-                self.assertEqual(files, {"Only_Big": [["tools/walk.py"]], "Only_Bin": [["tools/walk.py"]],
-                                         "Late_Nul": [["tools/late.bin"]], "Edge_Size": [["tools/edge.txt"]]}[name])
+                self.assertEqual(lint.is_name(name, set()), expected)
+        self.assertFalse(lint.is_name("a_bc", {"a_bc"}))
+
+    def test_spec_names_keep_the_first_line_and_skip_file_names(self):
+        rows = lint.spec_rows("`job_a` `my_file.txt`\n```\n`job_b`\n```\n`job_c` `job_a`")
+        self.assertEqual(lint.spec_names(self.tree, rows), {"job_a": 1, "job_c": 5})
+
+    def test_a_spec_naming_error_gives_nothing(self):
+        self.assertEqual(self.run_lint(lint_spec(("R1: throw `Error` with `HEAD` and `JSON`.",))), [])
+
+
+class ScanTests(unittest.TestCase):
+    def test_mask_blanks_strings_and_comments(self):
+        self.assertEqual(lint.mask("a = \"x#y\" # c\nb = '''q\nr''' + \"open\nz", "py"),
+                         "a = \"sss\"    \nb = '''s\ns''' + \"ssss\nz")
+        self.assertEqual(lint.mask("f<'a>(x: &'a str) { c = '}'; \"s\\\"t\" } // }", "rs"),
+                         "f<'a>(x: &'a str) { c = 's'; \"ssss\" }     ")
+        self.assertEqual(lint.mask("x = `a\nb` // y\n'#'", "js"), "x = `s\ns`     \n's'")
+        self.assertEqual(lint.mask("'''ab", "py"), "'''ss")
+        self.assertEqual(lint.mask("\"a\\", "py"), "\"ss")
+        self.assertEqual(lint.mask("#", "py"), " ")
+
+    def test_string_end(self):
+        self.assertEqual(lint.string_end("ab'c", 0, "'"), 2)
+        self.assertEqual(lint.string_end("a\\'b'", 0, "'"), 4)
+        self.assertEqual(lint.string_end("ab\ncd", 0, "\""), 2)
+        self.assertEqual(lint.string_end("ab\ncd`", 0, "`"), 5)
+        self.assertEqual(lint.string_end("ab\nc'''", 0, "'''"), 4)
+        self.assertEqual(lint.string_end("ab\\", 0, "'"), 3)
+
+    def test_closing_and_split_args(self):
+        self.assertEqual(lint.closing("f(a, [b), c]) d", 1), 11)
+        self.assertEqual(lint.closing("(()", 0), 2)
+        self.assertEqual(lint.split_args("a, f(b, c), {d: 1, e: 2}, [g, h]"), ["a", " f(b, c)", " {d: 1, e: 2}",
+                                                                                 " [g, h]"])
+        self.assertEqual(lint.split_args(""), [""])
+
+    def test_is_literal(self):
+        cases = [("[1, 2]", True), (" {'a': 1} ", True), ("(1, 2)", True), ("(1)", False), ("(1,)", True),
+                 ("'sss'", True), ("b\"ss\"", True), ("'''s'''", True), ("`s`", True), ("&\"s\"", True),
+                 ("vec![1]", True), ("&[1]", True), ("42", True), ("-3.5", True), (".5e3", True), ("1u32", True),
+                 ("1_000", True), ("x", False), ("[1] + y", False), ("'s' + y", False), ("", False),
+                 ("f(1)", False), ("{a}.b", False), ("x1", False), ("- 1", False)]
+        for arg, expected in cases:
+            with self.subTest(arg=arg):
+                self.assertEqual(lint.is_literal(arg), expected)
+
+    def test_asserts_literal(self):
+        cases = [("self.assertEqual(x, [1])", True), ("assertEqual(x, y)", False), ("assert_eq!(a, 1)", True),
+                 ("assert.equal(a, 's')", True), ("assert.deepEqual(a, {})", True), ("assert.strictEqual(a, 2)", True),
+                 ("expect(f(1)).toEqual([1, 2])", True), ("expect(x).toBe(3)", True), ("expect(x).toBe(y)", False),
+                 ("expect(3).toBeTruthy()", False), ("myassertEqual(x, 1)", False), ("assert.ok(1)", False),
+                 ("assert_eq!(a, b); assert_eq!(c, 2)", True), ("assertTrue(1)", False), ("toEqual(1)", False)]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(lint.asserts_literal(body), expected)
+
+    def test_test_spans(self):
+        python = "def test_a():\n    x\n\n    y\nz\n    def test_b(self):\n        q\n    w\nasync def test_c(): r"
+        self.assertEqual([python[a:b] for a, b in lint.test_spans(python, "py")],
+                         ["def test_a():\n    x\n\n    y", "    def test_b(self):\n        q",
+                          "async def test_c(): r"])
+        tabbed = "\tdef test_t():\n\t\tx\n\ty"
+        self.assertEqual([tabbed[a:b] for a, b in lint.test_spans(tabbed, "py")], ["\tdef test_t():\n\t\tx"])
+        rust = "#[test]\nfn a() { b { c } }\nfn d() {}\n#[test]"
+        self.assertEqual([rust[a:b] for a, b in lint.test_spans(rust, "rs")],
+                         ["#[test]\nfn a() { b { c } }", "#[test]"])
+        script = "test('a', () => { f(1) }); x.test(2); it ('b', g); fit(3)"
+        self.assertEqual([script[a:b] for a, b in lint.test_spans(script, "js")],
+                         ["test('a', () => { f(1) })", "it ('b', g)"])
+
+    def test_pinning_bodies(self):
+        text = "def test_a():\n    assertEqual(x, 's)')\ndef test_b():\n    assertEqual(x, y)\n"
+        self.assertEqual(lint.pinning_bodies(text, "tests/test_x.py"), ["def test_a():\n    assertEqual(x, 's)')"])
+
+    def test_code_warnings_cap_files_at_five(self):
+        scope = [lint.judge.glob_regex("in/**")]
+        files = [f"out/{n}" for n in range(7)] + ["in/a"]
+        found = lint.code_warnings("pinned", "n_m", 3, files, scope, "h")
+        self.assertEqual(found, [{"code": "pinned", "line": 3, "text": "n_m", "hint": "h; add it to the scope",
+                                  "files": files[:5]},
+                                 {"code": "pinned", "line": 3, "text": "n_m",
+                                  "hint": "h; allow that test to change in the requirements", "files": ["in/a"]}])
+        self.assertEqual(lint.code_warnings("pinned", "n_m", 3, [], scope, "h"), [])
+
+    def test_named_in_items(self):
+        items = [{"text": "see tests/test_a.py"}]
+        self.assertTrue(lint.named_in_items(items, "tests/test_a.py"))
+        self.assertFalse(lint.named_in_items(items, "test_a.py"))
+        self.assertFalse(lint.named_in_items(items, "tests/test_a.p"))
+
+
+FIXTURES = ROOT / "tests" / "fixtures" / "lint"
+CASES = {"48660bc": "docs/spec-warm-cleanup.md", "3131f89": "docs/spec-question.md", "9102333": "docs/spec-lint.md",
+         "7411ef5": "docs/spec-stable-suite.md", "7a78a3b": "docs/spec-readme.md", "ad113ef": "docs/spec-inspect.md"}
+PHYSICS = {
+    "src/physics.js": b"export function sampleField(x) { return x; }\nexport function predictOrbit(t) { return [t]; }\n",
+    "src/view.js": b"import { sampleField, predictOrbit } from './physics.js';\n",
+    "test/physics.test.js": (b"import { test } from 'node:test';\nimport assert from 'node:assert';\n"
+                             b"import { sampleField, predictOrbit } from '../src/physics.js';\n\n"
+                             b"test('orbit', () => {\n  predictOrbit(1);\n  assert.ok(sampleField(2));\n});\n"),
+}
+PINNING = b"\ntest('pinned', () => {\n  expect(predictOrbit(1)).toEqual([1, 2]);\n});\n"
+
+
+def fixture_files(case):
+    folder = FIXTURES / case
+    return {path.relative_to(folder).as_posix().removesuffix(".fixture"): path.read_bytes()
+            for path in folder.rglob("*.fixture")}
+
+
+class ReplayTests(unittest.TestCase):
+    def replay(self, files, rel):
+        repo, commit = make_repo(Path(tempfile.mkdtemp()), files)
+        found = lint.lint(str(repo), commit, rel, files[rel])
+        return [(w["code"], w["text"], w["files"]) for w in found if w["code"] in ("pinned", "enumeration")]
+
+    def lightjob_case(self, case):
+        return self.replay(fixture_files(case), CASES[case])
+
+    def test_job_58_pins_job_close(self):
+        self.assertIn(("pinned", "job_close", ["tests/test_lightjob.py"]), self.lightjob_case("48660bc"))
+
+    def test_jobs_51_and_53_enumerate_the_new_tools(self):
+        self.assertEqual([w for w in self.lightjob_case("3131f89") if w[0] == "enumeration"],
+                         [("enumeration", "job_question", ["tests/test_lightjob.py"]),
+                          ("enumeration", "job_answer", ["tests/test_lightjob.py"])])
+        self.assertEqual([w for w in self.lightjob_case("9102333") if w[0] == "enumeration"],
+                         [("enumeration", "job_lint", ["tests/test_lightjob.py"])])
+
+    def test_other_specs_give_neither_code(self):
+        self.assertEqual(self.lightjob_case("7a78a3b"), [])
+        self.assertEqual(self.lightjob_case("ad113ef"), [])
+
+    def test_job_56_names_tools_the_tool_list_pins(self):
+        self.assertEqual(self.lightjob_case("7411ef5"),
+                         [("pinned", name, ["tests/test_lightjob.py"]) for name in ("job_merge", "job_judge", "job_gate")])
+
+    def test_a_javascript_builtin_gives_nothing(self):
+        spec = lint_spec(("R1: throw `Error` when the orbit is empty.",), gate=("node --test",), scope=("src/view.js",))
+        self.assertEqual(self.replay({**PHYSICS, SPEC: spec.encode()}, SPEC), [])
+
+    def test_imported_names_are_pinned_only_by_a_literal_assertion(self):
+        spec = lint_spec(("R1: the view draws `sampleField` and `predictOrbit` from `src/physics.js`.",),
+                         gate=("node --test",), scope=("src/view.js",)).encode()
+        self.assertEqual(self.replay({**PHYSICS, SPEC: spec}, SPEC), [])
+        pinned = {**PHYSICS, SPEC: spec, "test/physics.test.js": PHYSICS["test/physics.test.js"] + PINNING}
+        self.assertEqual(self.replay(pinned, SPEC), [("pinned", "predictOrbit", ["test/physics.test.js"])])
+
+
+class TreeTests(LintCase):
+    def test_big_and_binary_blobs_are_skipped(self):
+        repo, commit = make_repo(self.folder, {
+            "tests/test_t.py": b"x = [Only_Big, Only_Bin, Only_Edge]\n", "a/big.txt": b"Only_Big " + b"x" * (1024 * 1024),
+            "a/edge.txt": b"Only_Edge " + b"y" * (1024 * 1024 - 10), "a/blob.bin": b"\0Only_Bin"})
+        tree = CountingTree(repo, commit)
+        self.addCleanup(tree.close)
+        found = lint.warnings(tree, SPEC, lint_spec(extra=("`Only_New`",)).encode())
+        self.assertEqual([w["files"] for w in found if w["code"] == "enumeration"], [["tests/test_t.py"]])
+        self.assertNotIn("a/big.txt", tree.reads)
+        self.assertIn("a/blob.bin", tree.reads)
 
     def test_each_blob_is_read_at_most_once_and_big_blobs_never(self):
         self.run_lint(lint_spec(gate=NO_TEST, extra=("`MAX_DEPTH`", "`WalkDir`")))
@@ -389,11 +657,41 @@ class OutsideTests(LintCase):
         self.assertEqual(self.tree.read(["gone.txt", "bad\nname", "src/store.py"]), {"src/store.py": "x = 1\n"})
         self.assertEqual(sorted(self.tree.reads), ["gone.txt", "src/store.py"])
 
-    def test_is_name(self):
-        self.assertTrue(lint.is_name("a::b", set()))
-        self.assertTrue(lint.is_name("aBcd", set()))
-        self.assertFalse(lint.is_name("aBc", set()))
-        self.assertFalse(lint.is_name("a_bc", {"a_bc"}))
+
+class JavaScriptTests(unittest.TestCase):
+    def test_is_test_file(self):
+        cases = [("src/a.test.js", True), ("a.spec.js", True), ("test/a.js", True), ("x/tests/y/a.js", True),
+                 ("src/a.js", False), ("test/a.ts", False), ("src/test.js", False), ("tests/a.json", False)]
+        for path, expected in cases:
+            with self.subTest(path=path):
+                self.assertEqual(lint.is_test_file(path), expected)
+
+    def test_node_runs(self):
+        path = "test/unit/a.test.js"
+        cases = [("node --test", True), ("node --test test", True), ("node --test ./test/", True),
+                 ("node --test test\\unit", True), ("node --test test/unit/a.test.js", True),
+                 ("node --test test/*/*.test.js", True), ("node --test src", False), ("node test/unit/a.test.js", False),
+                 ("node --test tes", False), ("/usr/bin/node.exe --test", True), ("npm test", True), ("npm t", True),
+                 ("npm --silent test", True), ("npm run test", True), ("npm run build", False), ("npm install", False),
+                 ("npm", False), ("python -m unittest", False)]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(lint.node_runs(command.split(), path), expected)
+
+    def test_runs_takes_javascript_files_to_node_only(self):
+        self.assertTrue(lint.runs(["true", "npm test"], "test/a.js"))
+        self.assertFalse(lint.runs(["python -m unittest discover -p *.js"], "test/a.js"))
+        self.assertFalse(lint.runs(["node --test"], "tests/test_a.py"))
+        self.assertFalse(lint.runs(["node --test"], "x/tests/a.rs"))
+
+    def test_untested_counts_javascript_tests(self):
+        repo, commit = make_repo(Path(tempfile.mkdtemp()), {"src/orbit.js": b"\n", "test/orbit.test.js": b"orbit\n"})
+        tree = lint.Tree(repo, commit)
+        self.addCleanup(tree.close)
+        found = lint.warnings(tree, SPEC, lint_spec(gate=NO_TEST).encode())
+        self.assertEqual([w["text"] for w in found if w["code"] == "untested"], ["test/orbit.test.js"])
+        found = lint.warnings(tree, SPEC, lint_spec(gate=("npm test",)).encode())
+        self.assertEqual([w["text"] for w in found if w["code"] == "untested"], [])
 
 
 class SpecRowsTests(unittest.TestCase):
@@ -408,13 +706,14 @@ class LargeRepoTests(unittest.TestCase):
         repo = folder / "repo"
         repo.mkdir()
         git(["init", "--quiet"], repo)
-        spec = lint_spec(extra=("`Wide_Name`",)).encode()
+        spec = lint_spec(extra=("`Wide_New`",)).encode()
         stream = [b"blob\nmark :1\ndata %d\n%s\n" % (len(spec), spec)]
         for n in range(5000):
             data = b"value %d Wide_Name\n" % n if n == 4321 else b"value %d\n" % n
             stream.append(b"blob\nmark :%d\ndata %d\n%s\n" % (n + 2, len(data), data))
         stream.append(b"commit refs/heads/main\ncommitter T <t@example.invalid> 0 +0000\ndata 4\nbase\n")
         stream.append(b"M 100644 :1 docs/spec.md\n")
+        stream.append(b"M 100644 inline tests/test_wide.py\ndata 36\nnames = [Wide_Name, Wide_A, Wide_B]\n")
         stream += [b"M 100644 :%d data/f%d.txt\n" % (n + 2, n) for n in range(5000)]
         subprocess.run(["git", "fast-import", "--quiet"], cwd=repo, input=b"".join(stream), env=GIT_ENV,
                        check=True, capture_output=True)
@@ -423,7 +722,7 @@ class LargeRepoTests(unittest.TestCase):
         started = time.monotonic()
         found = Lightjob(folder / "state").lint(SPEC, str(repo), "refs/heads/main")
         self.assertLess(time.monotonic() - started, 5)
-        self.assertEqual([w["files"] for w in found], [["data/f4321.txt"]])
+        self.assertEqual([w["files"] for w in found], [["tests/test_wide.py"]])
 
 
 class PostWarningTests(unittest.TestCase):
