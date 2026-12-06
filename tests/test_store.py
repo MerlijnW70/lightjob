@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from lightjob import store
-from lightjob.judge import GIT_ATTEMPTS, created_paths, retried, undo_failed
+from lightjob.judge import GIT_ATTEMPTS, GIT_PAUSE, created_paths, denied, retried, undo_failed
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_lightjob import GIT_ENV, git, load_tests
 
@@ -96,12 +96,13 @@ class Proc:
 class GitRetryTests(unittest.TestCase):
     def run_through(self, outcomes):
         runs, undos = [], []
+        self.pauses = []
 
         def run():
             runs.append(len(runs))
             return outcomes[len(runs) - 1]
 
-        proc = retried(run, lambda: undos.append(len(runs)))
+        proc = retried(run, lambda: undos.append(len(runs)), pause=self.pauses.append)
         return proc, len(runs), undos
 
     def test_an_access_error_is_retried_until_the_command_succeeds(self):
@@ -110,6 +111,8 @@ class GitRetryTests(unittest.TestCase):
                                               Proc(128, "fatal: Permission denied"), done])
         self.assertIs(proc, done)
         self.assertEqual((runs, undos), (3, [1, 2]))
+        self.assertEqual(self.pauses, [GIT_PAUSE, 2 * GIT_PAUSE])
+        self.assertEqual(GIT_PAUSE, 0.2)
 
     def test_three_access_errors_give_the_last_one(self):
         last = Proc(1, "error: Permission denied (third)")
@@ -124,6 +127,24 @@ class GitRetryTests(unittest.TestCase):
             proc, runs, undos = self.run_through([first, Proc(0)])
             self.assertIs(proc, first)
             self.assertEqual((runs, undos), (1, []))
+            self.assertEqual(self.pauses, [])
+
+    def test_a_lost_index_write_is_an_access_error_and_is_retried(self):
+        done = Proc(0)
+        proc, runs, undos = self.run_through([Proc(128, "fatal: unable to write new index file"),
+                                              Proc(128, "fatal: Unable to write index file"), done])
+        self.assertIs(proc, done)
+        self.assertEqual((runs, undos), (3, [1, 2]))
+
+    def test_access_errors_are_found_in_text_and_bytes_in_any_case(self):
+        for text in ("error: unable to write file 'a': Permission denied", "PERMISSION DENIED",
+                     "fatal: unable to write new index file", "fatal: unable to write index file",
+                     "error: Unable to write new index file"):
+            self.assertTrue(denied(text), text)
+            self.assertTrue(denied(text.encode("utf-8")), text)
+        for text in ("fatal: not a git repository", "error: patch failed: a.txt:1", "", "unable to write file x",
+                     bytes([255, 254])):
+            self.assertFalse(denied(text), text)
 
     def test_undo_removes_a_half_clone_and_aborts_an_am(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

@@ -6,12 +6,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 from lightjob import lint, merging
 from lightjob.jobs import Lightjob
-from lightjob.judge import parse_merge
+from lightjob.judge import GIT_ATTEMPTS, JUDGE_IDENTITY, parse_merge
 from lightjob.server import tool_result
 from lightjob.store import LightjobError, read_json, sha256_file
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -33,6 +34,29 @@ ENV_READ_ONLY = ("import os, stat; open('ro.txt', 'w').close(); os.chmod('ro.txt
 SIBLING_CHECK = "python -c \"import os, sys; sys.exit(0 if os.path.isfile('../lib/marker.txt') else 5)\""
 NEW = "x = 1"
 GOOD = "def answer():\n    return 42\n"
+HOLD = """import time
+from pathlib import Path
+git = Path(".git")
+with open("src/app.py", "rb"):
+    (git / "holding").write_text("", encoding="utf-8")
+    end = time.time() + 60
+    while not (git / "release").exists() and time.time() < end:
+        time.sleep(0.02)
+(git / "holding").unlink()
+"""
+HOLD_HOOK = """echo call >> .git/calls
+if [ -f .git/holding ]; then
+  if [ -f .git/release-on-retry ]; then
+    touch .git/release
+    while [ -f .git/holding ]; do sleep 0.02; done
+  fi
+  exit 0
+fi
+touch .git/held
+python .git/hold.py > /dev/null 2>&1 < /dev/null &
+while [ ! -f .git/holding ]; do sleep 0.02; done
+"""
+LINES = "".join(f"line {n}\n" for n in range(1, 11))
 
 
 def status_bytes(repo):
@@ -291,6 +315,14 @@ class RefusalTests(MergeCase):
         (self.repo / "src" / "new.py").write_text("mine\n", encoding="utf-8")
         self.assert_refused("touch paths the patches change: src/new.py;")
 
+    def test_a_status_that_fails_is_refused(self):
+        git_path(self.repo, "index").write_bytes(b"not an index")
+        with self.assertRaises(LightjobError) as raised:
+            self.app.merge(self.job)
+        self.assertIn(f"git status --porcelain -z --untracked-files=all failed in {self.repo.resolve()}: ",
+                      str(raised.exception))
+        self.assertNotIn("merges", self.job_json())
+
     def test_a_staged_change_is_refused(self):
         (self.repo / "README.md").write_text("staged\n", encoding="utf-8")
         git(["add", "README.md"], self.repo)
@@ -411,6 +443,49 @@ class RepositoryApplyTests(MergeCase):
         self.assertTrue(result["failed"].endswith("; the repository was restored"))
         self.assertEqual(result["untested_local_changes"], ["README.md"])
 
+    def hold_on_first_apply(self, release_on_retry):
+        (self.repo / ".git" / "hold.py").write_text(HOLD, encoding="utf-8")
+        if release_on_retry:
+            (self.repo / ".git" / "release-on-retry").write_text("", encoding="utf-8")
+        write_hook(self.repo, "applypatch-msg", HOLD_HOOK)
+
+    def release(self):
+        (self.repo / ".git" / "release").write_text("", encoding="utf-8")
+        while (self.repo / ".git" / "holding").exists():
+            time.sleep(0.02)
+
+    def calls(self):
+        return (self.repo / ".git" / "calls").read_text(encoding="utf-8").split()
+
+    def test_a_file_held_during_the_first_apply_is_retried_and_merged(self):
+        self.hold_on_first_apply(True)
+        old = head_of(self.repo)
+        result = self.app.merge(self.job)
+        self.release()
+        self.assertTrue(result["merged"], result)
+        self.assertEqual(self.calls(), ["call", "call"])
+        self.assertEqual(git(["rev-parse", "HEAD^"], self.repo), old)
+        self.assertEqual(self.file_at("HEAD", "src/app.py"), GOOD.strip())
+        self.assertEqual((self.repo / "src" / "New.py").read_text(encoding="utf-8").strip(), NEW)
+        self.assertEqual(status_bytes(self.repo), b"")
+        self.assertFalse((self.repo / ".git" / "holding").exists())
+
+    def test_a_file_held_through_every_attempt_fails_and_restores_the_repository(self):
+        self.hold_on_first_apply(False)
+        (self.repo / "README.md").write_text("local edit\n", encoding="utf-8")
+        before = self.state()
+        result = self.app.merge(self.job)
+        held = (self.repo / ".git" / "holding").exists()
+        self.release()
+        self.assertTrue(held)
+        self.assertEqual(self.calls(), ["call"] * GIT_ATTEMPTS)
+        self.assert_untouched(before, result)
+        self.assertIn("Permission denied", result["failed"])
+        self.assertTrue(result["failed"].startswith(f"git am in {self.repo.resolve()} failed: "), result)
+        self.assertTrue(result["failed"].endswith("; the repository was restored"))
+        self.assertFalse((self.repo / "src" / "New.py").exists())
+        self.assertEqual((self.repo / "README.md").read_text(encoding="utf-8"), "local edit\n")
+
     def test_a_tree_that_differs_is_undone(self):
         write_hook(self.repo, "post-applypatch", "echo extra > extra.txt\ngit add extra.txt\ngit commit -qm extra\n")
         before = self.state()
@@ -461,6 +536,71 @@ class MergeBlockTests(unittest.TestCase):
 
 
 class HelperTests(unittest.TestCase):
+    def patched_repo(self, folder):
+        repo = Path(folder) / "repo"
+        repo.mkdir()
+        git(["init", "--quiet"], repo)
+        (repo / "a.txt").write_text(LINES, encoding="utf-8")
+        (repo / "u.txt").write_text("user\n", encoding="utf-8")
+        git(["add", "-A"], repo)
+        git(["commit", "--quiet", "-m", "one"], repo)
+        head = git(["rev-parse", "HEAD"], repo)
+        (repo / "a.txt").write_text(LINES.replace("line 2\n", "line two\n"), encoding="utf-8")
+        (repo / "new").mkdir()
+        (repo / "new" / "b.txt").write_text("born\n", encoding="utf-8")
+        git(["add", "-A"], repo)
+        git(["commit", "--quiet", "-m", "two"], repo)
+        git(["format-patch", "--quiet", "-1", "-o", str(Path(folder) / "patches")], repo)
+        git(["reset", "--quiet", "--hard", head], repo)
+        return repo, head, next((Path(folder) / "patches").iterdir())
+
+    def test_restore_aborts_the_am_and_resets_only_the_touched_paths(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            repo, head, patch = self.patched_repo(folder)
+            write_hook(repo, "applypatch-msg", "exit 1\n")
+            failed = subprocess.run(["git", "am", "--quiet", str(patch)], cwd=repo, stdin=subprocess.DEVNULL,
+                                    capture_output=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertTrue(git_path(repo, "rebase-apply").is_dir())
+            (repo / "a.txt").write_text("half applied\n", encoding="utf-8")
+            (repo / "new").mkdir()
+            (repo / "new" / "b.txt").write_text("half born\n", encoding="utf-8")
+            (repo / "u.txt").write_text("user edit\n", encoding="utf-8")
+            merging.restore(repo, head, ["a.txt", "new/b.txt"])
+            self.assertFalse(git_path(repo, "rebase-apply").exists())
+            self.assertEqual((repo / "a.txt").read_text(encoding="utf-8"), LINES)
+            self.assertFalse((repo / "new" / "b.txt").exists())
+            self.assertEqual((repo / "u.txt").read_text(encoding="utf-8"), "user edit\n")
+            self.assertEqual(git(["rev-parse", "HEAD"], repo), head)
+            self.assertEqual(status_bytes(repo), b" M u.txt\n")
+
+    def test_restore_of_created_paths_only_stays_on_the_branch(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            repo, head, patch = self.patched_repo(folder)
+            (repo / "new").mkdir()
+            (repo / "new" / "b.txt").write_text("half born\n", encoding="utf-8")
+            merging.restore(repo, head, ["new/b.txt"])
+            self.assertFalse((repo / "new" / "b.txt").exists())
+            self.assertEqual(git_path(repo, "HEAD").read_text(encoding="utf-8"), "ref: refs/heads/master\n")
+            self.assertEqual(status_bytes(repo), b"")
+
+    def test_apply_patches_falls_back_to_a_three_way_merge_without_an_undo(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            repo, head, patch = self.patched_repo(folder)
+            (repo / "a.txt").write_text(LINES.replace("line 5\n", "line five\n"), encoding="utf-8")
+            git(["commit", "--quiet", "-am", "five"], repo)
+            plain = subprocess.run(["git", "apply", "--check", str(patch)], cwd=repo, stdin=subprocess.DEVNULL,
+                                   capture_output=True)
+            self.assertNotEqual(plain.returncode, 0)
+            undos = []
+            am = merging.apply_patches(repo, JUDGE_IDENTITY, [patch], undos.append)
+            self.assertEqual(am.returncode, 0, merging.output(am))
+            self.assertEqual(undos, [])
+            self.assertEqual((repo / "a.txt").read_text(encoding="utf-8"),
+                             LINES.replace("line 2\n", "line two\n").replace("line 5\n", "line five\n"))
+            self.assertEqual((repo / "new" / "b.txt").read_text(encoding="utf-8"), "born\n")
+            self.assertEqual(git(["log", "-1", "--format=%s|%cn"], repo), "two|lightjob judge")
+
     def test_split_dirty_folds_case_only_when_asked(self):
         dirty = ["src/new.py", "README.md", "Src/App.py"]
         touched = ["src/New.py", "src/App.py"]

@@ -20,11 +20,15 @@ def output(proc):
     return (proc.stdout + proc.stderr).decode("utf-8", errors="replace").strip()
 
 
-def read(args, cwd):
-    proc = run_git(args, cwd)
+def checked(args, cwd):
+    proc = judge.retried(lambda: run_git(args, cwd), lambda: None)
     if proc.returncode != 0:
         raise LightjobError(f"git {' '.join(args)} failed in {cwd}: {output(proc)}")
-    return proc.stdout.decode("utf-8", errors="replace").strip()
+    return proc.stdout.decode("utf-8", errors="replace")
+
+
+def read(args, cwd):
+    return checked(args, cwd).strip()
 
 
 def look(repo):
@@ -32,8 +36,8 @@ def look(repo):
     for name in IN_PROGRESS:
         args += ["--git-path", name]
     head, *paths = read(args, repo).splitlines()
-    status = run_git(["status", "--porcelain", "-z", "--untracked-files=all"], repo).stdout
-    entries = [entry for entry in status.decode("utf-8", errors="replace").split("\0") if entry]
+    status = checked(["status", "--porcelain", "-z", "--untracked-files=all"], repo)
+    entries = [entry for entry in status.split("\0") if entry]
     for name, path in zip(IN_PROGRESS, paths):
         if (Path(repo) / path).exists():
             return head, f"a git operation is in progress in {repo}: {name} exists; finish or abort it first", []
@@ -69,6 +73,26 @@ def remove_tree(path):
     return None
 
 
+def apply_patches(cwd, identity, patches, undo):
+    names = [str(p) for p in patches]
+    plain = [*identity, "am", "--quiet", *names]
+    am = judge.retried(lambda: run_git(plain, cwd), lambda: undo(plain))
+    if am.returncode == 0 or judge.denied(am.stderr):
+        return am
+    run_git(["am", "--abort"], cwd)
+    return run_git([*identity, "am", "-3", "--quiet", *names], cwd)
+
+
+def restore(repo, head, touched):
+    run_git(["am", "--abort"], repo)
+    listed = read(["ls-tree", "-r", "-z", "--name-only", head, "--", *touched], repo).split("\0")
+    tracked = [path for path in listed if path]
+    if tracked:
+        run_git(["checkout", head, "--", *tracked], repo)
+    for path in sorted(set(touched) - set(tracked)):
+        (Path(repo) / path).unlink(missing_ok=True)
+
+
 def merge_delivery(job, delivery, spec_text, attempt):
     gate = judge.parse_spec(spec_text)
     env = judge.parse_env(spec_text)
@@ -97,13 +121,7 @@ def tested(job, gate, env, commands, delivery, dirty, attempt, record):
     clone = attempt / "work" / "clone"
     judge.fresh_clone(str(repo), head, clone)
     judge.prepare_siblings(job, gate, clone, False)
-    am_args = [*judge.JUDGE_IDENTITY, "am", "-3", "--quiet", *[str(p) for p in patches]]
-    for attempt_no in range(judge.GIT_ATTEMPTS):
-        am = run_git(am_args, clone)
-        if am.returncode == 0 or judge.ACCESS_DENIED not in output(am) or attempt_no == judge.GIT_ATTEMPTS - 1:
-            break
-        run_git(["am", "--abort"], clone)
-        run_git(["reset", "--quiet", "--hard", head], clone)
+    am = apply_patches(clone, judge.JUDGE_IDENTITY, patches, lambda args: judge.undo_failed(args, clone))
     if am.returncode != 0:
         record["failed"] = f"the patches do not apply on HEAD {head}: {output(am)}"
         return
@@ -140,9 +158,9 @@ def apply_to_repo(repo, tree, touched, patches, record):
     identity = run_git([*OWN_IDENTITY, "var", "GIT_COMMITTER_IDENT"], repo)
     if identity.returncode != 0:
         return f"no git identity in {repo}: {output(identity)}; set user.name and user.email"
-    am = run_git([*OWN_IDENTITY, "am", "-3", "--quiet", *[str(p) for p in patches]], repo)
+    am = apply_patches(repo, OWN_IDENTITY, patches, lambda args: restore(repo, head, touched))
     if am.returncode != 0:
-        run_git(["am", "--abort"], repo)
+        restore(repo, head, touched)
         return f"git am in {repo} failed: {output(am)}; the repository was restored"
     new_head, applied = read(["rev-parse", "HEAD", "HEAD^{tree}"], repo).splitlines()
     if applied != tree:

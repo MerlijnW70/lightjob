@@ -45,16 +45,24 @@ SKIP_CONSTRUCT = re.compile(r"@(?:\w+\.)*" + SKIP_NAMES + r"\b"
                             r"|\bt\.Skip(?:Now|f)?\(")
 STRING_LITERAL = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`")
 JUDGE_IDENTITY = ["-c", "user.name=lightjob judge", "-c", "user.email=judge@lightjob.invalid"]
-ACCESS_DENIED = "Permission denied"
+ACCESS_ERRORS = ("permission denied", "unable to write new index file", "unable to write index file")
 GIT_ATTEMPTS = 3
+GIT_PAUSE = 0.2
 
 
-def retried(run, again, attempts=GIT_ATTEMPTS):
+def denied(text):
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    return any(marker in text.lower() for marker in ACCESS_ERRORS)
+
+
+def retried(run, again, attempts=GIT_ATTEMPTS, pause=time.sleep):
     for attempt in range(1, attempts + 1):
         proc = run()
-        if proc.returncode == 0 or ACCESS_DENIED not in proc.stderr or attempt == attempts:
+        if proc.returncode == 0 or not denied(proc.stderr) or attempt == attempts:
             return proc
         again()
+        pause(GIT_PAUSE * attempt)
 
 
 def created_paths(patch):
