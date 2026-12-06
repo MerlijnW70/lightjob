@@ -20,6 +20,25 @@ def call(app, name, job):
     return result["content"][0]["text"]
 
 
+class CloseAnswerTests(JobCase):
+    def test_job_close_answers_the_summary(self):
+        result = tool_result(self.app, {"name": "job_close", "arguments": {"job": self.job, "reason": "done"}})
+        self.assertFalse(result["isError"])
+        self.assertEqual(json.loads(result["content"][0]["text"])["state"], "closed")
+        again = tool_result(self.app, {"name": "job_close", "arguments": {"job": self.job, "reason": "done"}})
+        self.assertTrue(again["isError"])
+        self.assertIn(f"job {self.job} is closed", again["content"][0]["text"])
+
+    def test_job_close_needs_a_reason(self):
+        result = tool_result(self.app, {"name": "job_close", "arguments": {"job": self.job}})
+        self.assertTrue(result["isError"])
+        self.assertIn("reason", result["content"][0]["text"])
+
+    def test_unknown_tool_names_nine_tools(self):
+        result = tool_result(self.app, {"name": "job_nope", "arguments": {}})
+        self.assertIn("nine job_ tools", result["content"][0]["text"])
+
+
 class CompactTests(unittest.TestCase):
     def test_dumps_has_no_spaces_or_indentation(self):
         self.assertEqual(dumps({"a": [1, 2], "b": {"c": "d e"}}), '{"a":[1,2],"b":{"c":"d e"}}')

@@ -11,6 +11,7 @@ import threading
 import time
 import tokenize
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from lightjob.jobs import Lightjob
@@ -581,7 +582,92 @@ class NoDeviationTests(JobCase):
         self.assertEqual([(i["kind"], i["text"]) for i in items], [("deviation", "Changed X.")])
 
 
-BRIEF_KEYS = ["job", "title", "repo", "commit", "base", "spec_sha256", "requirements", "edge_cases", "examples",
+class CloseTests(JobCase):
+    def closed_job(self):
+        self.app.close(self.job, "  no longer needed  ")
+        return f"job {self.job} is closed: no longer needed"
+
+    def test_close_records_the_reason_and_time_and_returns_the_summary(self):
+        before = datetime.now(timezone.utc).replace(microsecond=0)
+        summary = self.app.close(self.job, "  no longer needed  ")
+        after = datetime.now(timezone.utc)
+        self.assertEqual(summary, {"id": self.job, "title": "answer", "state": "closed", "rounds": 0, "bounty": 10})
+        closed = self.app.store.load_job(self.job)["closed"]
+        self.assertEqual(sorted(closed), ["closed", "reason"])
+        self.assertEqual(closed["reason"], "no longer needed")
+        when = datetime.fromisoformat(closed["closed"])
+        self.assertEqual(when.utcoffset(), timedelta(0))
+        self.assertTrue(before <= when <= after)
+
+    def test_close_needs_a_reason(self):
+        for reason in ("", "   ", None, 3):
+            with self.assertRaisesRegex(LightjobError, "reason must be a non-empty string"):
+                self.app.close(self.job, reason)
+        self.assertNotIn("closed", self.app.store.load_job(self.job))
+
+    def test_close_is_refused_for_a_closed_job(self):
+        self.closed_job()
+        with self.assertRaisesRegex(LightjobError, f"^job {self.job} is closed; "):
+            self.app.close(self.job, "again")
+        self.assertEqual(self.app.store.load_job(self.job)["closed"]["reason"], "no longer needed")
+
+    def test_close_is_refused_for_a_paid_job(self):
+        job = self.app.store.load_job(self.job)
+        self.app.store.save_job({**job, "payment": {"amount": 10}})
+        with self.assertRaisesRegex(LightjobError, f"^job {self.job} is paid; "):
+            self.app.close(self.job, "too late")
+        self.assertNotIn("closed", self.app.store.load_job(self.job))
+
+    def test_a_delivered_job_can_be_closed(self):
+        self.app.deliver(self.job, self.delivery(self.good_files()))
+        self.assertEqual(self.app.status()["jobs"][0]["state"], "delivered")
+        self.assertEqual(self.app.close(self.job, "stop")["state"], "closed")
+        self.assertEqual(self.app.status()["jobs"][0]["state"], "closed")
+
+    def test_status_and_brief_show_closed(self):
+        self.assertIsNone(self.app.status(self.job)["closed_reason"])
+        self.closed_job()
+        self.assertEqual(self.app.status()["jobs"][0]["state"], "closed")
+        status = self.app.status(self.job)
+        self.assertEqual(status["state"], "closed")
+        self.assertEqual(status["closed_reason"], "no longer needed")
+        self.assertEqual(self.app.brief(self.job)["state"], "closed")
+
+    def test_deliver_is_refused_for_a_closed_job(self):
+        message = self.closed_job()
+        with self.assertRaisesRegex(LightjobError, f"^{message}$"):
+            self.app.deliver(self.job, self.delivery(self.good_files()))
+        self.assertEqual(self.app.store.load_job(self.job)["deliveries"], [])
+
+    def test_judge_verdict_and_pay_are_refused_for_a_closed_job(self):
+        self.app.deliver(self.job, self.delivery(self.good_files()))
+        message = self.closed_job()
+        for call in (lambda: self.app.judge(self.job), lambda: self.app.verdict(self.job, True, "", []),
+                     lambda: self.app.pay(self.job)):
+            with self.assertRaisesRegex(LightjobError, f"^{message}$"):
+                call()
+        job = self.app.store.load_job(self.job)
+        self.assertEqual(job["verdicts"], [])
+        self.assertIsNone(job["payment"])
+
+    def test_gate_is_refused_for_a_closed_job(self):
+        message = self.closed_job()
+        with self.assertRaisesRegex(LightjobError, f"^{message}$"):
+            self.app.gate(self.job, str(self.repo))
+
+    def test_a_job_without_the_closed_field_loads_and_works(self):
+        job = self.app.store.load_job(self.job)
+        self.assertNotIn("closed", job)
+        self.assertEqual(self.app.status()["jobs"][0]["state"], "open")
+        self.assertEqual(self.app.brief(self.job)["state"], "open")
+        self.assertEqual(self.app.gate(self.job, str(self.repo))["gate"], "full")
+        self.app.deliver(self.job, self.delivery(self.good_files()))
+        self.assertEqual(self.app.verdict(self.job, False, "not yet", [])["verdict"]["pass"], False)
+        self.assertEqual(self.app.status(self.job)["state"], "failed")
+        self.assertIsNone(self.app.status(self.job)["closed_reason"])
+
+
+BRIEF_KEYS = ["job", "title", "state", "repo", "commit", "base", "spec_sha256", "requirements", "edge_cases", "examples",
               "scope", "gate", "env", "rules", "deliver", "rounds"]
 FULL_REQUIREMENTS = (
     "## Requirements",
@@ -627,6 +713,7 @@ class BriefTests(JobCase):
         self.assertEqual(list(brief), BRIEF_KEYS)
         self.assertEqual(brief["job"], self.job)
         self.assertEqual(brief["title"], "answer")
+        self.assertEqual(brief["state"], "open")
         self.assertEqual(brief["commit"], self.commit)
         self.assertEqual(brief["base"], self.commit)
         self.assertEqual(Path(brief["repo"]), self.repo.resolve())
@@ -1042,8 +1129,8 @@ class McpTests(unittest.TestCase):
                 send({"jsonrpc": "2.0", "method": "notifications/initialized"})
                 listed = ask({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
                 names = sorted(t["name"] for t in listed["result"]["tools"])
-                self.assertEqual(names, ["job_brief", "job_deliver", "job_gate", "job_judge", "job_pay", "job_post",
-                                         "job_status", "job_verdict"])
+                self.assertEqual(names, ["job_brief", "job_close", "job_deliver", "job_gate", "job_judge", "job_pay",
+                                         "job_post", "job_status", "job_verdict"])
                 called = ask({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                               "params": {"name": "job_status", "arguments": {}}})
                 self.assertFalse(called["result"]["isError"])

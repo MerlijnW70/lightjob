@@ -122,8 +122,24 @@ class Lightjob:
             )
 
 
-    def deliver(self, job_id, directory):
+    def close(self, job_id, reason):
         job = self.store.load_job(str(job_id))
+        reason = _text(reason, "reason")
+        state = self.state(job)
+        if state in ("paid", "closed"):
+            raise LightjobError(f"job {job['id']} is {state}; only a job that is neither paid nor closed can be closed")
+        job["closed"] = {"reason": reason, "closed": now()}
+        self.store.save_job(job)
+        return self.summary(job)
+
+    def _open_job(self, job_id):
+        job = self.store.load_job(str(job_id))
+        if job.get("closed") is not None:
+            raise LightjobError(f"job {job['id']} is closed: {job['closed']['reason']}")
+        return job
+
+    def deliver(self, job_id, directory):
+        job = self._open_job(job_id)
         if job["payment"] is not None:
             raise LightjobError(f"job {job['id']} is paid and closed; post a new job for more work")
         source = Path(_text(directory, "dir")).resolve()
@@ -154,7 +170,7 @@ class Lightjob:
 
 
     def judge(self, job_id):
-        job = self.store.load_job(str(job_id))
+        job = self._open_job(job_id)
         delivery = self._latest_delivery(job)
         n = delivery["n"]
         report_path = self.store.report_path(job["id"], n)
@@ -203,7 +219,7 @@ class Lightjob:
 
 
     def verdict(self, job_id, passed, reason, answers):
-        job = self.store.load_job(str(job_id))
+        job = self._open_job(job_id)
         delivery = self._latest_delivery(job)
         n = delivery["n"]
         if not isinstance(passed, bool):
@@ -276,7 +292,7 @@ class Lightjob:
 
 
     def pay(self, job_id):
-        job = self.store.load_job(str(job_id))
+        job = self._open_job(job_id)
         if job["payment"] is not None:
             raise LightjobError(f"job {job['id']} is already paid: {job['payment']}")
         delivery = self._latest_delivery(job)
@@ -318,6 +334,7 @@ class Lightjob:
         return {
             "job": job["id"],
             "title": job["title"],
+            "state": self.state(job),
             "repo": job["repo"],
             "commit": job["commit"],
             "base": job["commit"],
@@ -344,7 +361,7 @@ class Lightjob:
     def gate(self, job_id, directory, full=False):
         if not isinstance(full, bool):
             raise LightjobError("full must be true or false")
-        job = self.store.load_job(str(job_id))
+        job = self._open_job(job_id)
         committed = self._committed_spec(job["repo"], job["commit"], job["spec"]["rel"])
         text = committed.decode("utf-8", errors="replace")
         gate, env = judge.parse_spec(text), judge.parse_env(text)
@@ -393,8 +410,10 @@ class Lightjob:
             if path.is_file():
                 reports.append(read_json(path))
         fails = [v for v in job["verdicts"] if not v["pass"]]
+        closed = job.get("closed")
         return {**self.summary(job), "job": job, "reports": reports,
-                "last_fail_reason": fails[-1]["reason"] if fails else None}
+                "last_fail_reason": fails[-1]["reason"] if fails else None,
+                "closed_reason": None if closed is None else closed["reason"]}
 
     def summary(self, job):
         return {"id": job["id"], "title": job["title"], "state": self.state(job),
@@ -403,6 +422,8 @@ class Lightjob:
     def state(self, job):
         if job["payment"] is not None:
             return "paid"
+        if job.get("closed") is not None:
+            return "closed"
         if not job["deliveries"]:
             return "open"
         n = job["deliveries"][-1]["n"]
