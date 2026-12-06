@@ -23,6 +23,7 @@ RULES = (
     "Iterate with job_gate; run it with full=true once before delivering.",
     "Run the gate with job_gate; do not read full logs.",
 )
+SPEC_KEYS = ("path", "rel", "sha256", "commit_sha256")
 FINAL_MESSAGE = "Final message: the delivery sha256, the gate result, the deviations. Nothing else."
 GATE_TAIL = 30
 
@@ -58,12 +59,31 @@ class Lightjob:
         if top.returncode != 0:
             raise LightjobError(f"repo {repo_path} is not a git repository; give the path of a git working tree")
         repo_path = Path(top.stdout.strip()).resolve()
+        version = self.check_spec(repo_path, commit, spec)
+
+        job_id = self.store.new_job_id()
+        job = {
+            "id": job_id,
+            "title": title,
+            "bounty": bounty,
+            "repo": str(repo_path),
+            "commit": version["commit"],
+            "spec": {key: version[key] for key in SPEC_KEYS},
+            "versions": [version],
+            "created": version["pinned"],
+            "deliveries": [],
+            "verdicts": [],
+            "payment": None,
+        }
+        self.store.save_job(job)
+        return self.summary(job)
+
+    def check_spec(self, repo_path, commit, spec):
         resolved = judge.git(["rev-parse", "--verify", "--quiet", _text(commit, "commit") + "^{commit}"],
                              cwd=repo_path, check=False)
         if resolved.returncode != 0:
             raise LightjobError(f"commit {commit!r} does not exist in {repo_path}; give a commit sha or ref")
         sha = resolved.stdout.strip()
-
         spec_path = Path(_text(spec, "spec"))
         if not spec_path.is_absolute():
             spec_path = repo_path / spec_path
@@ -79,30 +99,59 @@ class Lightjob:
             raise LightjobError(f"spec {rel} is not in commit {sha}; commit the spec, then post that commit")
         self._spec_matches_commit(repo_path, sha, rel)
         committed = self._committed_spec(repo_path, sha, rel)
-        judge.parse_spec(committed.decode("utf-8", errors="replace"))
-        judge.check_brief(committed.decode("utf-8", errors="replace"))
-        context.context_items(repo_path, sha, context.parse_context(committed.decode("utf-8", errors="replace")) or [])
+        text = committed.decode("utf-8", errors="replace")
+        judge.parse_spec(text)
+        judge.check_brief(text)
+        context.context_items(repo_path, sha, context.parse_context(text) or [])
+        return {"rel": rel, "path": str(spec_path), "commit": sha, "sha256": sha256_file(spec_path),
+                "commit_sha256": sha256_bytes(committed), "pinned": now()}
 
-        job_id = self.store.new_job_id()
-        job = {
-            "id": job_id,
-            "title": title,
-            "bounty": bounty,
-            "repo": str(repo_path),
-            "commit": sha,
-            "spec": {
-                "path": str(spec_path),
-                "rel": rel,
-                "sha256": sha256_file(spec_path),
-                "commit_sha256": sha256_bytes(committed),
-            },
-            "created": now(),
-            "deliveries": [],
-            "verdicts": [],
-            "payment": None,
-        }
+    @staticmethod
+    def versions(job):
+        if "versions" in job:
+            return job["versions"]
+        return [{**job["spec"], "commit": job["commit"], "pinned": job["created"]}]
+
+    def question(self, job_id, text):
+        job = self._unpaid_job(job_id)
+        questions = job.setdefault("questions", [])
+        record = {"id": f"q{len(questions) + 1}", "text": _text(text, "text"), "asked": now(), "answer": None}
+        questions.append(record)
         self.store.save_job(job)
-        return self.summary(job)
+        return {"job": job["id"], "question": record}
+
+    def answer(self, job_id, question, text, spec=None, commit=None):
+        job = self._unpaid_job(job_id)
+        text = _text(text, "text")
+        if (spec is None) != (commit is None):
+            raise LightjobError("spec and commit go together: give both for a new spec version, or neither")
+        record = next((q for q in job.get("questions", []) if q["id"] == question), None)
+        if record is None:
+            raise LightjobError(f"job {job['id']} has no question {question!r}")
+        if record["answer"] is not None:
+            raise LightjobError(f"question {question} of job {job['id']} is already answered")
+        versions = self.versions(job)
+        answer = {"text": text, "answered": now(), "version": len(versions)}
+        if spec is not None:
+            version = self.check_spec(Path(job["repo"]), commit, spec)
+            job["versions"] = [*versions, version]
+            job["commit"] = version["commit"]
+            job["spec"] = {key: version[key] for key in SPEC_KEYS}
+            answer["version"] = len(job["versions"])
+            (self.store.job_dir(job["id"]) / "mutants.json").unlink(missing_ok=True)
+        record["answer"] = answer
+        self.store.save_job(job)
+        return {"job": job["id"], "question": record, "version": answer["version"]}
+
+    def _unpaid_job(self, job_id):
+        job = self._open_job(job_id)
+        if job["payment"] is not None:
+            raise LightjobError(f"job {job['id']} is paid and closed; post a new job for more work")
+        return job
+
+    @staticmethod
+    def open_questions(job):
+        return [q["id"] for q in job.get("questions", []) if q["answer"] is None]
 
     @staticmethod
     def _committed_spec(repo, sha, rel):
@@ -163,7 +212,7 @@ class Lightjob:
         digest = sha256_file(tar_path)
         write_atomic(target / "delivery.sha256", f"{digest}  delivery.tar\n".encode("utf-8"))
         delivery = {"n": n, "sha256": digest, "tar": str(tar_path), "files": str(files),
-                    "source": str(source), "delivered": now()}
+                    "source": str(source), "delivered": now(), "version": len(self.versions(job))}
         job["deliveries"].append(delivery)
         self.store.save_job(job)
         return {"job": job["id"], "delivery": delivery}
@@ -179,18 +228,22 @@ class Lightjob:
                 f"delivery {n} of job {job['id']} is already judged ({report_path}); "
                 "a new round needs a new delivery"
             )
-        spec = job["spec"]
-        current = sha256_file(spec["path"]) if Path(spec["path"]).is_file() else "missing"
-        if current != spec["sha256"]:
-            raise LightjobError(
-                f"spec sha256 mismatch: {spec['path']} is now {current}, the job was posted with "
-                f"{spec['sha256']}; restore the spec or post a new job"
-            )
-        self._spec_matches_commit(job["repo"], job["commit"], spec["rel"])
-        committed = self._committed_spec(job["repo"], job["commit"], spec["rel"])
+        versions = self.versions(job)
+        number = delivery.get("version", 1)
+        spec = versions[number - 1]
+        if number == len(versions):
+            path = job["spec"]["path"]
+            current = sha256_file(path) if Path(path).is_file() else "missing"
+            if current != spec["sha256"]:
+                raise LightjobError(
+                    f"spec sha256 mismatch: {path} is now {current}, the job was posted with "
+                    f"{spec['sha256']}; restore the spec or post a new job"
+                )
+            self._spec_matches_commit(job["repo"], spec["commit"], spec["rel"])
+        committed = self._committed_spec(job["repo"], spec["commit"], spec["rel"])
         if sha256_bytes(committed) != spec["commit_sha256"]:
             raise LightjobError(
-                f"spec sha256 mismatch: {spec['rel']} at {job['commit']} is now {sha256_bytes(committed)}, "
+                f"spec sha256 mismatch: {spec['rel']} at {spec['commit']} is now {sha256_bytes(committed)}, "
                 f"the job was posted with {spec['commit_sha256']}"
             )
         tar_sha = sha256_file(delivery["tar"])
@@ -200,15 +253,16 @@ class Lightjob:
                 "deliver a new round instead"
             )
         job_dir = self.store.job_dir(job["id"])
-        result = judge.judge_delivery(job, delivery, committed.decode("utf-8", errors="replace"),
-                                      job_dir / "work", job_dir / "logs" / str(n), job_dir / "warm",
+        result = judge.judge_delivery({**job, "commit": spec["commit"]}, delivery,
+                                      committed.decode("utf-8", errors="replace"), job_dir / "work", job_dir / "logs" / str(n), job_dir / "warm",
                                       job_dir / "mutants.json")
         report = {
             "job": job["id"],
             "delivery": n,
             "delivery_sha256": delivery["sha256"],
             "spec_sha256": spec["sha256"],
-            "commit": job["commit"],
+            "spec_version": number,
+            "commit": spec["commit"],
             "judged": now(),
             "passed": all(c["passed"] for c in result["checks"].values()),
             **result,
@@ -237,6 +291,10 @@ class Lightjob:
                 raise LightjobError(f"answers name ids not in the report of delivery {n}: {', '.join(unknown)}")
 
         if passed:
+            questions = self.open_questions(job)
+            if questions:
+                raise LightjobError(f"a pass is refused: open questions: {', '.join(questions)}; answer them with "
+                                    "job_answer first")
             if report is None or report["delivery_sha256"] != delivery["sha256"]:
                 raise LightjobError(f"no judge report for delivery {n}; call job_judge first")
             failed = [name for name in ("apply", "scope", "gate", "repeat")
@@ -331,6 +389,10 @@ class Lightjob:
                       "mutants": "off" if gate.mutants is None else gate.mutants}
         refs = context.parse_context(text)
         extra = {} if refs is None else {"context": context.context_items(job["repo"], job["commit"], refs)}
+        if job.get("questions"):
+            extra["questions"] = self.question_rows(job)
+        if len(self.versions(job)) > 1:
+            extra["versions"] = self.version_rows(job)
         return {
             "job": job["id"],
             "title": job["title"],
@@ -352,7 +414,8 @@ class Lightjob:
                               "section", "gate.log": "the output of the gate commands"},
                 "patches": patches,
                 "call": {"tool": "job_deliver", "arguments": {"job": job["id"], "dir": "<the delivery directory>"}},
-                "text": f"Make a directory holding patches/ from {patches}, notes.md and gate.log, "
+                "text": f"Build on commit {job['commit']}. Make a directory holding patches/ from {patches}, "
+                        "notes.md and gate.log, "
                         f"then call job_deliver(job=\"{job['id']}\", dir=<that directory>). {FINAL_MESSAGE}",
             },
             "rounds": self.rounds(job),
@@ -384,6 +447,15 @@ class Lightjob:
         return {"gate": speed, "commands": rows}
 
     @staticmethod
+    def question_rows(job):
+        return [{"id": q["id"], "text": q["text"], "asked": q["asked"],
+                 "answer": "open" if q["answer"] is None else q["answer"]["text"]} for q in job.get("questions", [])]
+
+    def version_rows(self, job):
+        return [{"n": n, "commit": v["commit"], "pinned": v["pinned"], "sha256": v["sha256"]}
+                for n, v in enumerate(self.versions(job), start=1)]
+
+    @staticmethod
     def rounds(job):
         rounds = []
         for delivery in job["deliveries"]:
@@ -412,6 +484,7 @@ class Lightjob:
         fails = [v for v in job["verdicts"] if not v["pass"]]
         closed = job.get("closed")
         return {**self.summary(job), "job": job, "reports": reports,
+                "questions": self.question_rows(job), "versions": self.version_rows(job),
                 "last_fail_reason": fails[-1]["reason"] if fails else None,
                 "closed_reason": None if closed is None else closed["reason"]}
 

@@ -121,6 +121,34 @@ TOOLS = [
         },
     },
     {
+        "name": "job_question",
+        "description": "Ask the poster a question about a job that is neither closed nor paid; a pass waits until "
+                       "every question is answered.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job": JOB, "text": {"type": "string", "description": "The question."}},
+            "required": ["job", "text"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "job_answer",
+        "description": "Answer a question of a job; with spec and commit together, pin a new spec version that "
+                       "later deliveries are judged against.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job": JOB,
+                "question": {"type": "string", "description": "Question id, such as q1."},
+                "text": {"type": "string", "description": "The answer."},
+                "spec": {"type": "string", "description": "Spec markdown file of the new version."},
+                "commit": {"type": "string", "description": "Commit sha or ref of the new version."},
+            },
+            "required": ["job", "question", "text"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "job_status",
         "description": "Without job: all jobs with state, rounds and bounty. With job: its full history.",
         "inputSchema": {"type": "object", "properties": {"job": JOB}, "additionalProperties": False},
@@ -189,6 +217,11 @@ def call_tool(app, name, args):
         return app.gate(args.get("job"), args.get("dir"), args.get("full", False))
     if name == "job_close":
         return app.close(args.get("job"), args.get("reason"))
+    if name == "job_question":
+        return app.question(args.get("job"), args.get("text"))
+    if name == "job_answer":
+        return app.answer(args.get("job"), args.get("question"), args.get("text"), args.get("spec"),
+                          args.get("commit"))
     if name == "job_brief":
         return brief_answer(app.brief(args.get("job")))
     return app.status(args.get("job"))
@@ -198,7 +231,7 @@ def tool_result(app, params):
     name = params.get("name")
     args = params.get("arguments") or {}
     if name not in TOOL_NAMES:
-        return error_content(f"unknown tool {name!r}; tools/list gives the nine job_ tools")
+        return error_content(f"unknown tool {name!r}; tools/list gives the eleven job_ tools")
     if not isinstance(args, dict):
         return error_content("arguments must be an object")
     allowed = set(TOOL_NAMES[name]["inputSchema"]["properties"])

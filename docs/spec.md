@@ -10,6 +10,10 @@ One developer hands small, written build jobs to AI workers, judges each deliver
 4. `job_verdict` records the judge's decision. To pass, every check must have passed and every open item must be answered. A fail records a reason, which `job_status` shows to the worker for the next round.
 5. `job_pay` writes a payment to the ledger. It only does so for a job whose latest delivery has a passing verdict tied to that delivery's sha256.
 
+## Questions and spec versions
+
+`job_question` records a question (`q1`, `q2`, ...) on a job that is neither closed nor paid. `job_answer` records the answer; with `spec` and `commit` together it pins a new spec version after the same checks `job_post` makes, and clears the job's mutant cache. Each version keeps `rel`, `path`, `commit`, `sha256`, `commit_sha256` and the time it was pinned; a job written before versions has one, made from its `spec` and `commit`. Each delivery records the version that was current when it was made, and `job_judge` judges it against that version's commit and text. `job_verdict` refuses a pass while any question is open.
+
 ## Strict judge (`job_judge`)
 
 The spec file must hold two fenced blocks. `lightjob-scope` lists the paths a delivery may change, one glob per line. `lightjob-gate` lists the commands to run, one per line, all of which must exit 0. `job_judge`:
@@ -31,7 +35,7 @@ A fail needs a non-empty reason. A verdict always names the delivery sha256 it j
 
 ## Tools
 
-`job_post(spec, repo, commit, bounty, title)`, `job_deliver(job, dir)`, `job_judge(job)`, `job_verdict(job, pass, reason, answers)`, `job_pay(job)`, `job_status(job?)`. `job_status` with no job lists all jobs with their state, rounds and bounty. With a job, it gives the full history: deliveries, reports, verdicts and payment. Nothing else is in scope: no networking, no chain, no accounts.
+`job_post(spec, repo, commit, bounty, title)`, `job_deliver(job, dir)`, `job_judge(job)`, `job_verdict(job, pass, reason, answers)`, `job_pay(job)`, `job_status(job?)`, `job_question(job, text)`, `job_answer(job, question, text, spec?, commit?)`. `job_status` with no job lists all jobs with their state, rounds and bounty. With a job, it gives the full history: deliveries, reports, verdicts and payment. Nothing else is in scope: no networking, no chain, no accounts.
 
 Errors come back as MCP tool results with `isError` true and a message saying what is wrong and what would fix it.
 
