@@ -5,7 +5,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import context, judge
+from . import context, judge, lint
 from .store import LightjobError, Store, read_json, sha256_bytes, sha256_file, write_atomic, write_json
 
 
@@ -53,14 +53,9 @@ class Lightjob:
     def post(self, spec, repo, commit, bounty, title):
         title = _text(title, "title")
         bounty = _number(bounty, "bounty")
-        repo_path = Path(_text(repo, "repo")).resolve()
-        if not repo_path.is_dir():
-            raise LightjobError(f"repo {repo_path} is not a directory; give the path of a git working tree")
-        top = judge.git(["rev-parse", "--show-toplevel"], cwd=repo_path, check=False)
-        if top.returncode != 0:
-            raise LightjobError(f"repo {repo_path} is not a git repository; give the path of a git working tree")
-        repo_path = Path(top.stdout.strip()).resolve()
+        repo_path = self._repo(repo)
         version = self.check_spec(repo_path, commit, spec)
+        warnings = self.warnings(repo_path, version)
 
         job_id = self.store.new_job_id()
         job = {
@@ -77,14 +72,28 @@ class Lightjob:
             "payment": None,
         }
         self.store.save_job(job)
-        return self.summary(job)
+        return {**self.summary(job), "warnings": warnings}
 
-    def check_spec(self, repo_path, commit, spec):
+    @staticmethod
+    def _repo(repo):
+        repo_path = Path(_text(repo, "repo")).resolve()
+        if not repo_path.is_dir():
+            raise LightjobError(f"repo {repo_path} is not a directory; give the path of a git working tree")
+        top = judge.git(["rev-parse", "--show-toplevel"], cwd=repo_path, check=False)
+        if top.returncode != 0:
+            raise LightjobError(f"repo {repo_path} is not a git repository; give the path of a git working tree")
+        return Path(top.stdout.strip()).resolve()
+
+    @staticmethod
+    def _commit(repo_path, commit):
         resolved = judge.git(["rev-parse", "--verify", "--quiet", _text(commit, "commit") + "^{commit}"],
                              cwd=repo_path, check=False)
         if resolved.returncode != 0:
             raise LightjobError(f"commit {commit!r} does not exist in {repo_path}; give a commit sha or ref")
-        sha = resolved.stdout.strip()
+        return resolved.stdout.strip()
+
+    @staticmethod
+    def _spec_file(repo_path, spec):
         spec_path = Path(_text(spec, "spec"))
         if not spec_path.is_absolute():
             spec_path = repo_path / spec_path
@@ -95,16 +104,30 @@ class Lightjob:
             raise LightjobError(f"spec {spec_path} is not inside the repository {repo_path}") from None
         if not spec_path.is_file():
             raise LightjobError(f"spec {spec_path} is not a file")
+        return spec_path, rel
+
+    @staticmethod
+    def warnings(repo_path, version):
+        return lint.lint(repo_path, version["commit"], version["rel"], Path(version["path"]).read_bytes())
+
+    def lint(self, spec, repo, commit):
+        repo_path = self._repo(repo)
+        sha = self._commit(repo_path, commit)
+        spec_path, rel = self._spec_file(repo_path, spec)
+        return lint.lint(repo_path, sha, rel, spec_path.read_bytes())
+
+    def check_spec(self, repo_path, commit, spec):
+        sha = self._commit(repo_path, commit)
+        spec_path, rel = self._spec_file(repo_path, spec)
         blob = judge.git(["cat-file", "-e", f"{sha}:{rel}"], cwd=repo_path, check=False)
         if blob.returncode != 0:
             raise LightjobError(f"spec {rel} is not in commit {sha}; commit the spec, then post that commit")
         self._spec_matches_commit(repo_path, sha, rel)
         committed = self._committed_spec(repo_path, sha, rel)
         text = committed.decode("utf-8", errors="replace")
-        judge.parse_spec(text)
-        judge.check_brief(text)
-        judge.parse_evidence(text)
-        context.context_items(repo_path, sha, context.parse_context(text) or [])
+        faults = lint.spec_faults(repo_path, sha, text)
+        if faults:
+            raise LightjobError(faults[0])
         return {"rel": rel, "path": str(spec_path), "commit": sha, "sha256": sha256_file(spec_path),
                 "commit_sha256": sha256_bytes(committed), "pinned": now()}
 
@@ -134,8 +157,10 @@ class Lightjob:
             raise LightjobError(f"question {question} of job {job['id']} is already answered")
         versions = self.versions(job)
         answer = {"text": text, "answered": now(), "version": len(versions)}
+        warnings = None
         if spec is not None:
             version = self.check_spec(Path(job["repo"]), commit, spec)
+            warnings = self.warnings(Path(job["repo"]), version)
             job["versions"] = [*versions, version]
             job["commit"] = version["commit"]
             job["spec"] = {key: version[key] for key in SPEC_KEYS}
@@ -143,7 +168,10 @@ class Lightjob:
             (self.store.job_dir(job["id"]) / "mutants.json").unlink(missing_ok=True)
         record["answer"] = answer
         self.store.save_job(job)
-        return {"job": job["id"], "question": record, "version": answer["version"]}
+        result = {"job": job["id"], "question": record, "version": answer["version"]}
+        if warnings is not None:
+            result["warnings"] = warnings
+        return result
 
     def _unpaid_job(self, job_id):
         job = self._open_job(job_id)

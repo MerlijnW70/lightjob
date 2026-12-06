@@ -31,6 +31,22 @@ TOOLS = [
         },
     },
     {
+        "name": "job_lint",
+        "description": "Warn about a spec before posting it: what job_post would refuse, vague requirement words, "
+                       "references to undefined items, tests of the scope no gate command runs and names used "
+                       "outside the scope. Reads the spec on disk and the repository at the commit; changes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec": {"type": "string", "description": "Spec markdown file, absolute or relative to repo."},
+                "repo": {"type": "string", "description": "Path of the git working tree."},
+                "commit": {"type": "string", "description": "Commit sha or ref to read the repository at."},
+            },
+            "required": ["spec", "repo", "commit"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "job_deliver",
         "description": "Deliver a round: a directory with patches/ (git format-patch output), notes.md and logs.",
         "inputSchema": {
@@ -222,6 +238,8 @@ def evidence_images(value):
 def call_tool(app, name, args):
     if name == "job_post":
         return app.post(args.get("spec"), args.get("repo"), args.get("commit"), args.get("bounty"), args.get("title"))
+    if name == "job_lint":
+        return app.lint(args.get("spec"), args.get("repo"), args.get("commit"))
     if name == "job_deliver":
         return app.deliver(args.get("job"), args.get("dir"))
     if name == "job_judge":
@@ -248,7 +266,7 @@ def tool_result(app, params):
     name = params.get("name")
     args = params.get("arguments") or {}
     if name not in TOOL_NAMES:
-        return error_content(f"unknown tool {name!r}; tools/list gives the eleven job_ tools")
+        return error_content(f"unknown tool {name!r}; tools/list gives the twelve job_ tools")
     if not isinstance(args, dict):
         return error_content("arguments must be an object")
     allowed = set(TOOL_NAMES[name]["inputSchema"]["properties"])

@@ -14,6 +14,10 @@ One developer hands small, written build jobs to AI workers, judges each deliver
 
 `job_question` records a question (`q1`, `q2`, ...) on a job that is neither closed nor paid. `job_answer` records the answer; with `spec` and `commit` together it pins a new spec version after the same checks `job_post` makes, and clears the job's mutant cache. Each version keeps `rel`, `path`, `commit`, `sha256`, `commit_sha256` and the time it was pinned; a job written before versions has one, made from its `spec` and `commit`. Each delivery records the version that was current when it was made, and `job_judge` judges it against that version's commit and text. `job_verdict` refuses a pass while any question is open.
 
+## Lint
+
+`job_lint(spec, repo, commit)` reads the spec on disk and the repository at the commit, changes nothing and returns a list of warnings, each with `code`, `line`, `text` and `hint`: `uncommitted` (the disk text is not the committed one; the other checks run on the disk text), `invalid` (a refusal `job_post` would make, from the same validation function), `vague` (a requirement or edge case with an unmeasurable word and no digit), `ref` (a reference to an undefined item), `untested` (a test file naming a scope file's stem that no gate command runs) and `outside` (a name from an inline code span used in a file outside the scope, listing up to 5 files). `job_post`, and `job_answer` when it pins a version, return the same list as `warnings` and do not store it.
+
 ## Evidence
 
 A spec may hold a fenced block `lightjob-evidence`, one item a line: `<path>: <what it must show>`, split at the first `": "`. The path is relative to the delivery's `evidence/` directory and uses `/`. `job_post` refuses a block with no item, and a line whose path leaves `evidence/` (a `..` part with `/` or `\`, or an absolute path such as `/x`, `\x`, `C:\x`, `C:x` or `\\host\x`) or is listed twice. `job_brief` shows the listed files and that they go in `evidence/` of the delivery.
@@ -41,7 +45,7 @@ A fail needs a non-empty reason. A verdict always names the delivery sha256 it j
 
 ## Tools
 
-`job_post(spec, repo, commit, bounty, title)`, `job_deliver(job, dir)`, `job_judge(job)`, `job_verdict(job, pass, reason, answers)`, `job_pay(job)`, `job_status(job?)`, `job_question(job, text)`, `job_answer(job, question, text, spec?, commit?)`. `job_status` with no job lists all jobs with their state, rounds and bounty. With a job, it gives the full history: deliveries, reports, verdicts and payment. Nothing else is in scope: no networking, no chain, no accounts.
+`job_post(spec, repo, commit, bounty, title)`, `job_deliver(job, dir)`, `job_judge(job)`, `job_verdict(job, pass, reason, answers)`, `job_pay(job)`, `job_status(job?)`, `job_question(job, text)`, `job_answer(job, question, text, spec?, commit?)`, `job_lint(spec, repo, commit)`. `job_status` with no job lists all jobs with their state, rounds and bounty. With a job, it gives the full history: deliveries, reports, verdicts and payment. Nothing else is in scope: no networking, no chain, no accounts.
 
 Errors come back as MCP tool results with `isError` true and a message saying what is wrong and what would fix it.
 
