@@ -336,6 +336,7 @@ NAMES_FILES = {
                             b"    def test_list(self):\n"
                             b"        self.assertEqual(names(), [\"tool_alpha\", \"tool_beta\",\n"
                             b"                                   \"tool_gamma\"])\n\n"
+                            b"    def test_pins(self):\n        self.assertEqual(tool_alpha() + tool_beta(), 2)\n\n"
                             b"    def test_calls(self):\n        tool_delta()\n        self.assertTrue(WalkDir)\n\n"
                             b"    def test_dict(self):\n        self.assertEqual(walk_more(), {\"a\": 1})\n\n\n"
                             b"def helper():\n    self.assertEqual(walk_less(), 1)\n"),
@@ -385,6 +386,9 @@ class PinnedTests(NamesCase):
         self.assertEqual(self.codes("`rust_law` `predictOrbit` `walk_more`", code="pinned"),
                          [("rust_law", ["server/tests/law.rs"]), ("predictOrbit", ["test/orbit.test.js"]),
                           ("walk_more", ["tests/test_tools.py"])])
+
+    def test_a_name_only_inside_a_string_literal_is_not_pinned(self):
+        self.assertEqual(self.codes("`tool_gamma`", code="pinned"), [])
 
     def test_calls_without_a_literal_assertion_are_not_pinned(self):
         self.assertEqual(self.codes("`rust_call` `sampleField` `tool_delta` `walk_less` `WalkDir`", code="pinned"),
@@ -547,7 +551,7 @@ class ScanTests(unittest.TestCase):
 
     def test_pinning_bodies(self):
         text = "def test_a():\n    assertEqual(x, 's)')\ndef test_b():\n    assertEqual(x, y)\n"
-        self.assertEqual(lint.pinning_bodies(text, "tests/test_x.py"), ["def test_a():\n    assertEqual(x, 's)')"])
+        self.assertEqual(lint.pinning_bodies(text, "tests/test_x.py"), ["def test_a():\n    assertEqual(x, 'ss')"])
 
     def test_code_warnings_cap_files_at_five(self):
         scope = [lint.judge.glob_regex("in/**")]
@@ -594,23 +598,17 @@ class ReplayTests(unittest.TestCase):
     def lightjob_case(self, case):
         return self.replay(fixture_files(case), CASES[case])
 
-    def test_job_58_pins_job_close(self):
-        self.assertIn(("pinned", "job_close", ["tests/test_lightjob.py"]), self.lightjob_case("48660bc"))
-
     def test_jobs_51_and_53_enumerate_the_new_tools(self):
-        self.assertEqual([w for w in self.lightjob_case("3131f89") if w[0] == "enumeration"],
+        self.assertEqual(self.lightjob_case("3131f89"),
                          [("enumeration", "job_question", ["tests/test_lightjob.py"]),
                           ("enumeration", "job_answer", ["tests/test_lightjob.py"])])
-        self.assertEqual([w for w in self.lightjob_case("9102333") if w[0] == "enumeration"],
+        self.assertEqual(self.lightjob_case("9102333"),
                          [("enumeration", "job_lint", ["tests/test_lightjob.py"])])
 
     def test_other_specs_give_neither_code(self):
-        self.assertEqual(self.lightjob_case("7a78a3b"), [])
-        self.assertEqual(self.lightjob_case("ad113ef"), [])
-
-    def test_job_56_names_tools_the_tool_list_pins(self):
-        self.assertEqual(self.lightjob_case("7411ef5"),
-                         [("pinned", name, ["tests/test_lightjob.py"]) for name in ("job_merge", "job_judge", "job_gate")])
+        for case in ("48660bc", "7411ef5", "7a78a3b", "ad113ef"):
+            with self.subTest(case=case):
+                self.assertEqual(self.lightjob_case(case), [])
 
     def test_a_javascript_builtin_gives_nothing(self):
         spec = lint_spec(("R1: throw `Error` when the orbit is empty.",), gate=("node --test",), scope=("src/view.js",))

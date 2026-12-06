@@ -440,7 +440,7 @@ def test_spans(masked, lang):
 def pinning_bodies(text, path):
     lang = PurePosixPath(path).suffix[1:]
     masked = mask(text, lang)
-    return [text[start:end] for start, end in test_spans(masked, lang) if asserts_literal(masked[start:end])]
+    return [masked[start:end] for start, end in test_spans(masked, lang) if asserts_literal(masked[start:end])]
 
 
 def named_in_items(items, path):
