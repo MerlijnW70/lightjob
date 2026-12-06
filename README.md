@@ -74,7 +74,7 @@ Antigravity:
 | `job_gate` | Run the job's gate in your clone: the fast gate if the spec has fast lines, else the full gate. |
 | `job_inspect` | Read one open item of the latest report whole, or the latest delivery's diff with lines added and removed per file. |
 | `job_deliver` | Deliver a round: from a clone with `notes` (lightjob writes patches, notes and the last full gate's logs), or a directory with patches, notes and logs. |
-| `job_judge` | Judge the latest delivery. |
+| `job_judge` | Judge the latest delivery in the background, waiting up to `wait` seconds (default 90) for the report; past that it answers state `judging`. |
 | `job_verdict` | Record a pass or fail for the latest delivery. |
 | `job_pay` | Write a payment to the ledger for a job whose latest delivery passed. |
 | `job_merge` | Apply a passed delivery's patches to the repository if the merge commands pass in a clone. |

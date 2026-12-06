@@ -1,8 +1,14 @@
+import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+import threading
+import time
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,6 +36,14 @@ GATE_TAIL = 30
 EVIDENCE_WHY = 20
 DIRTY_NAMES = 10
 DEVIATIONS = re.compile(r"(?m)^## Deviations[ \t]*\r?$")
+HEARTBEAT_SECONDS = 5
+STALE_SECONDS = 60
+READ_SECONDS = 1.0
+READ_PAUSE = 0.05
+POLL_SECONDS = 0.1
+WAIT_MAX = 110
+LOG_TAIL = 20
+PACKAGE_PARENT = Path(__file__).resolve().parent.parent
 
 
 def now():
@@ -48,9 +62,42 @@ def _text(value, name):
     return value.strip()
 
 
+class JudgingExists(LightjobError):
+    pass
+
+
+def child_options():
+    if os.name == "nt":
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW
+        return [{"creationflags": flags | subprocess.CREATE_BREAKAWAY_FROM_JOB}, {"creationflags": flags}]
+    return [{"start_new_session": True}]
+
+
+def read_status(path, seconds=READ_SECONDS):
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return read_json(path)
+        except FileNotFoundError:
+            return None
+        except (ValueError, PermissionError):
+            if time.monotonic() >= deadline:
+                return {}
+            time.sleep(READ_PAUSE)
+
+
+def update_status(path, **fields):
+    status = read_status(path)
+    if status is not None:
+        write_atomic(path, json.dumps({**status, **fields}).encode("utf-8"))
+
+
 class Lightjob:
     def __init__(self, root):
         self.store = Store(root)
+        self.popen = subprocess.Popen
+        self.children = {}
+        self.stale_seconds = STALE_SECONDS
 
 
     def post(self, spec, repo, commit, bounty, title):
@@ -206,6 +253,7 @@ class Lightjob:
 
     def close(self, job_id, reason):
         job = self.store.load_job(str(job_id))
+        self._not_judging(job)
         reason = _text(reason, "reason")
         state = self.state(job)
         if state in ("paid", "closed"):
@@ -295,6 +343,7 @@ class Lightjob:
 
     def _deliver_dir(self, job_id, directory, extra):
         job = self._unpaid_job(job_id)
+        self._not_judging(job)
         source = Path(_text(directory, "dir")).resolve()
         if not source.is_dir():
             raise LightjobError(f"dir {source} is not a directory; give the delivery directory")
@@ -322,9 +371,7 @@ class Lightjob:
         return {"job": job["id"], "delivery": delivery}
 
 
-    def judge(self, job_id):
-        job = self._open_job(job_id)
-        delivery = self._latest_delivery(job)
+    def _judge_inputs(self, job, delivery):
         n = delivery["n"]
         report_path = self.store.report_path(job["id"], n)
         if report_path.exists():
@@ -356,6 +403,13 @@ class Lightjob:
                 f"delivery {n} was altered: its tar hashes to {tar_sha}, recorded {delivery['sha256']}; "
                 "deliver a new round instead"
             )
+        return report_path, number, spec, committed
+
+    def judge(self, job_id):
+        job = self._open_job(job_id)
+        delivery = self._latest_delivery(job)
+        n = delivery["n"]
+        report_path, number, spec, committed = self._judge_inputs(job, delivery)
         job_dir = self.store.job_dir(job["id"])
         result = judge.judge_delivery({**job, "commit": spec["commit"]}, delivery,
                                       committed.decode("utf-8", errors="replace"), job_dir / "work", job_dir / "logs" / str(n), job_dir / "warm",
@@ -376,8 +430,148 @@ class Lightjob:
         return report
 
 
+    def status_path(self, job_id, n):
+        return self.store.job_dir(job_id) / "judging" / f"{n}.json"
+
+    def _judging(self, job, n):
+        if self.store.report_path(job["id"], n).exists():
+            return "judged", None
+        status = read_status(self.status_path(job["id"], n))
+        if status is None:
+            return "none", None
+        last = status.get("heartbeat", status.get("started", 0))
+        if "exit_code" not in status and time.time() - last < self.stale_seconds:
+            return "running", status
+        return "failed", status
+
+    def judge_state(self, job_id):
+        job = self._open_job(job_id)
+        return self._judging(job, self._latest_delivery(job)["n"])[0]
+
+    def judging(self, job):
+        if not job["deliveries"]:
+            return None
+        n = job["deliveries"][-1]["n"]
+        state, status = self._judging(job, n)
+        if state != "running":
+            return None
+        return {"delivery": n, "seconds": round(time.time() - status["started"], 1)}
+
+    def _not_judging(self, job):
+        running = self.judging(job)
+        if running is not None:
+            raise LightjobError(
+                f"job {job['id']} is judging delivery {running['delivery']} for {running['seconds']} s; "
+                "call job_judge to wait for its report, then try again"
+            )
+
+    def _spawn(self, command, log):
+        options = child_options()
+        for number, extra in enumerate(options, start=1):
+            try:
+                return self.popen(command, cwd=PACKAGE_PARENT, stdin=subprocess.DEVNULL, stdout=log,
+                                  stderr=subprocess.STDOUT, **extra)
+            except OSError:
+                if number == len(options):
+                    raise
+
+    def judge_start(self, job_id):
+        job = self._open_job(job_id)
+        delivery = self._latest_delivery(job)
+        n = delivery["n"]
+        self._judge_inputs(job, delivery)
+        path = self.status_path(job["id"], n)
+        path.parent.mkdir(exist_ok=True)
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            raise JudgingExists(f"delivery {n} of job {job['id']} is already being judged; "
+                                "call job_judge to wait for its report") from None
+        started = time.time()
+        command = [sys.executable, "-m", "lightjob", "--dir", str(self.store.root), "--judge-one", job["id"], str(n)]
+        try:
+            with open(path.with_suffix(".log"), "wb") as log:
+                proc = self._spawn(command, log)
+        except BaseException:
+            os.close(fd)
+            path.unlink()
+            raise
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(json.dumps({"started": started, "pid": proc.pid}).encode("utf-8"))
+        self.children[(job["id"], n)] = proc
+        return {"job": job["id"], "delivery": n, "pid": proc.pid, "started": started}
+
+    @staticmethod
+    def wait_seconds(value):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= WAIT_MAX:
+            raise LightjobError(f"wait must be a whole number of seconds from 0 to {WAIT_MAX}, got {value!r}")
+        return value
+
+    def judge_wait(self, job_id, seconds):
+        seconds = self.wait_seconds(seconds)
+        deadline = time.monotonic() + seconds
+        while True:
+            job = self._open_job(job_id)
+            n = self._latest_delivery(job)["n"]
+            state, status = self._judging(job, n)
+            if state == "judged":
+                return self._judged(job["id"], n)
+            if state == "none":
+                raise LightjobError(f"delivery {n} of job {job['id']} is not being judged; job_judge starts it")
+            if state == "failed":
+                return self._failed(job["id"], n, status)
+            if time.monotonic() >= deadline:
+                return {"job": job["id"], "delivery": n, "state": "judging",
+                        "seconds": round(time.time() - status["started"], 1)}
+            time.sleep(POLL_SECONDS)
+
+    def _judged(self, job_id, n):
+        proc = self.children.pop((job_id, n), None)
+        if proc is not None:
+            proc.wait()
+        path = self.store.report_path(job_id, n)
+        return {**read_json(path), "path": str(path)}
+
+    def _failed(self, job_id, n, status):
+        self.children.pop((job_id, n), None)
+        path = self.status_path(job_id, n)
+        log = path.with_suffix(".log")
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines() if log.is_file() else []
+        path.unlink(missing_ok=True)
+        return {"job": job_id, "delivery": n, "state": "failed", "failure": status.get("exit_code", "unknown"),
+                "log": "\n".join(lines[-LOG_TAIL:])}
+
+    def run_judging(self, job_id, n, seconds=HEARTBEAT_SECONDS):
+        path = self.status_path(job_id, n)
+        stop = threading.Event()
+
+        def beat():
+            while not stop.wait(seconds):
+                update_status(path, heartbeat=time.time())
+
+        thread = threading.Thread(target=beat)
+        thread.start()
+        code = 1
+        try:
+            print(f"lightjob: judging delivery {n} of job {job_id}", flush=True)
+            latest = self._latest_delivery(self.store.load_job(job_id))["n"]
+            if latest != n:
+                raise LightjobError(f"delivery {n} of job {job_id} is not its latest delivery {latest}")
+            report = self.judge(job_id)
+            print(f"lightjob: report {report['path']}", flush=True)
+            code = 0
+        except Exception:
+            traceback.print_exc()
+        finally:
+            stop.set()
+            thread.join()
+            update_status(path, heartbeat=time.time(), exit_code=code)
+        return code
+
+
     def verdict(self, job_id, passed, reason, answers):
         job = self._open_job(job_id)
+        self._not_judging(job)
         delivery = self._latest_delivery(job)
         n = delivery["n"]
         if not isinstance(passed, bool):
@@ -469,6 +663,7 @@ class Lightjob:
 
     def pay(self, job_id):
         job = self._open_job(job_id)
+        self._not_judging(job)
         if job["payment"] is not None:
             raise LightjobError(f"job {job['id']} is already paid: {job['payment']}")
         delivery = self._latest_delivery(job)
@@ -494,6 +689,7 @@ class Lightjob:
 
     def merge(self, job_id):
         job = self._open_job(job_id)
+        self._not_judging(job)
         merges = job.get("merges", [])
         done = [m for m in merges if m["merged"]]
         if done:
@@ -611,6 +807,7 @@ class Lightjob:
         if not isinstance(full, bool):
             raise LightjobError("full must be true or false")
         job = self._open_job(job_id)
+        self._not_judging(job)
         committed = self._committed_spec(job["repo"], job["commit"], job["spec"]["rel"])
         text = committed.decode("utf-8", errors="replace")
         gate, env = judge.parse_spec(text), judge.parse_env(text)
@@ -695,7 +892,9 @@ class Lightjob:
                 reports.append(read_json(path))
         fails = [v for v in job["verdicts"] if not v["pass"]]
         closed = job.get("closed")
-        return {**self.summary(job), "job": job, "reports": reports,
+        running = self.judging(job)
+        extra = {} if running is None else {"judging": running}
+        return {**self.summary(job), **extra, "job": job, "reports": reports,
                 "questions": self.question_rows(job), "versions": self.version_rows(job),
                 "merges": job.get("merges", []),
                 "last_fail_reason": fails[-1]["reason"] if fails else None,

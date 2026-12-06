@@ -7,7 +7,7 @@ import traceback
 from pathlib import Path
 
 from . import __version__
-from .jobs import Lightjob
+from .jobs import JudgingExists, Lightjob
 from .store import LightjobError
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -65,10 +65,14 @@ TOOLS = [
     },
     {
         "name": "job_judge",
-        "description": "Judge the latest delivery: apply, scope, gate, shortcut and comment scan and deviations.",
+        "description": "Judge the latest delivery in the background: apply, scope, gate, shortcut and comment scan "
+                       "and deviations. Waits up to wait seconds for the report; if it has not come, answers state "
+                       "judging, and a later call waits again.",
         "inputSchema": {
             "type": "object",
-            "properties": {"job": JOB},
+            "properties": {"job": JOB,
+                           "wait": {"type": "integer", "minimum": 0, "maximum": 110,
+                                    "description": "Seconds to wait for the report (default 90)."}},
             "required": ["job"],
             "additionalProperties": False,
         },
@@ -210,6 +214,7 @@ TOOLS = [
 
 TOOL_NAMES = {tool["name"]: tool for tool in TOOLS}
 TAIL_LINES = 20
+WAIT_DEFAULT = 90
 TEXT_LIMIT = 120
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif"}
 
@@ -246,6 +251,8 @@ def failed_detail(name, check):
 
 
 def judge_answer(report):
+    if "state" in report:
+        return report
     checks = {}
     for name, check in report["checks"].items():
         checks[name] = {"passed": check["passed"]}
@@ -271,6 +278,16 @@ def evidence_images(value):
     return images
 
 
+def judge_tool(app, job_id, wait):
+    seconds = app.wait_seconds(wait)
+    if app.judge_state(job_id) == "none":
+        try:
+            app.judge_start(job_id)
+        except JudgingExists:
+            pass
+    return app.judge_wait(job_id, seconds)
+
+
 def call_tool(app, name, args):
     if name == "job_post":
         return app.post(args.get("spec"), args.get("repo"), args.get("commit"), args.get("bounty"), args.get("title"))
@@ -279,7 +296,7 @@ def call_tool(app, name, args):
     if name == "job_deliver":
         return app.deliver(args.get("job"), args.get("dir"), args.get("clone"), args.get("notes"))
     if name == "job_judge":
-        return judge_answer(app.judge(args.get("job")))
+        return judge_answer(judge_tool(app, args.get("job"), args.get("wait", WAIT_DEFAULT)))
     if name == "job_verdict":
         return app.verdict(args.get("job"), args.get("pass"), args.get("reason"), args.get("answers"))
     if name == "job_pay":
@@ -389,10 +406,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="lightjob", description="A minimal MCP server for small build jobs.")
     parser.add_argument("--dir", default=None,
                         help="state directory (default: $LIGHTJOB_DIR when set and not empty, else .lightjob in the home directory)")
+    parser.add_argument("--judge-one", nargs=2, metavar=("JOB", "N"),
+                        help="judge delivery N of JOB, write its report and exit; speaks no MCP")
     args = parser.parse_args(argv)
     root, source = state_dir(args.dir, os.environ)
     sys.stderr.write(f"lightjob: state directory {root} (from {source})\n")
     sys.stderr.flush()
+    if args.judge_one is not None:
+        job_id, n = args.judge_one
+        sys.exit(Lightjob(root).run_judging(job_id, int(n)))
     serve(Lightjob(root), sys.stdin.buffer, sys.stdout.buffer)
 
 
