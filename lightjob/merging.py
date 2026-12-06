@@ -97,7 +97,13 @@ def tested(job, gate, env, commands, delivery, dirty, attempt, record):
     clone = attempt / "work" / "clone"
     judge.fresh_clone(str(repo), head, clone)
     judge.prepare_siblings(job, gate, clone, False)
-    am = run_git([*judge.JUDGE_IDENTITY, "am", "-3", "--quiet", *[str(p) for p in patches]], clone)
+    am_args = [*judge.JUDGE_IDENTITY, "am", "-3", "--quiet", *[str(p) for p in patches]]
+    for attempt_no in range(judge.GIT_ATTEMPTS):
+        am = run_git(am_args, clone)
+        if am.returncode == 0 or judge.ACCESS_DENIED not in output(am) or attempt_no == judge.GIT_ATTEMPTS - 1:
+            break
+        run_git(["am", "--abort"], clone)
+        run_git(["reset", "--quiet", "--hard", head], clone)
     if am.returncode != 0:
         record["failed"] = f"the patches do not apply on HEAD {head}: {output(am)}"
         return
