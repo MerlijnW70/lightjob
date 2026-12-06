@@ -238,6 +238,23 @@ class RefTests(LintCase):
         self.assertEqual(self.run_lint(text, "ref"), [])
 
 
+class OptionTests(LintCase):
+    def test_an_option_without_a_colon_is_warned(self):
+        gate = ("timeout 30", "mutants-budget 45", "warm=true", *GATE)
+        found = self.run_lint(lint_spec(gate=gate), "option")
+        self.assertEqual([(w["line"], w["text"]) for w in found],
+                         [(12, "timeout 30"), (13, "mutants-budget 45"), (14, "warm=true")])
+        self.assertEqual(found[1]["hint"], "this runs as a command; write `mutants-budget: 45` for the gate option")
+
+    def test_options_with_a_colon_and_other_blocks_are_not_warned(self):
+        text = lint_spec(gate=("timeout: 30", "fast: python -m unittest -q", *GATE),
+                         extra=(FENCE + "text", "timeout 30", FENCE, "timeout 30"))
+        self.assertEqual(self.run_lint(text, "option"), [])
+
+    def test_a_command_starting_with_an_option_word_is_not_warned(self):
+        self.assertEqual(self.run_lint(lint_spec(gate=("timeouts.sh", "fastlane test", *GATE)), "option"), [])
+
+
 class UntestedTests(LintCase):
     def untested(self, gate):
         return [w["text"] for w in self.run_lint(lint_spec(gate=gate), "untested")]

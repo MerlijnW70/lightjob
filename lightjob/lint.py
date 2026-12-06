@@ -519,6 +519,19 @@ def enumeration_warnings(tree, names, scope, rel, items):
     return found
 
 
+def option_warnings(rows):
+    found, block = [], None
+    for number, line, _ in rows:
+        if judge.FENCE_LINE.match(line):
+            block = None if block else line.strip().strip("`").strip()
+            continue
+        head = re.match(r"\s*(" + "|".join(map(re.escape, judge.GATE_OPTIONS)) + r")(\s+|=)(\S.*)", line)
+        if block == "lightjob-gate" and head:
+            found.append(warning("option", number, line.strip(),
+                                 f"this runs as a command; write `{head.group(1)}: {head.group(3)}` for the gate option"))
+    return found
+
+
 def warnings(tree, rel, data):
     text = data.decode("utf-8", "replace").replace("\r\n", "\n")
     rows = spec_rows(text)
@@ -530,7 +543,7 @@ def warnings(tree, rel, data):
     found += [warning("invalid", fault_line(rows, fault), fault, "job_post refuses this spec until it is fixed")
               for fault in faults]
     items = spec_items(rows)
-    found += vague_warnings(items) + ref_warnings(rows, items)
+    found += vague_warnings(items) + ref_warnings(rows, items) + option_warnings(rows)
     scope = [judge.glob_regex(glob) for glob in judge.fenced_block(text, "lightjob-scope") or []]
     try:
         commands = judge.parse_spec(text).commands

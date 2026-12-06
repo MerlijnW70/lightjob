@@ -126,6 +126,10 @@ SIBLING = re.compile(r"(?P<name>[A-Za-z0-9._-]+)=(?P<path>.+)@(?P<commit>[^@\s]+
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
+GATE_OPTIONS = ("timeout", "warm", "keep", "sibling", "comments", "mutants", "mutants-budget", "mutants-args",
+                "fast", "repeat", "load")
+
+
 def parse_spec(text):
     scope = fenced_block(text, "lightjob-scope")
     gate = fenced_block(text, "lightjob-gate")
@@ -136,8 +140,7 @@ def parse_spec(text):
     spec = GateSpec(scope=scope, commands=[])
     budget_line = None
     for line in gate:
-        option = re.fullmatch(r"(timeout|warm|keep|sibling|comments|mutants|mutants-budget|mutants-args|fast|repeat|load)"
-                              r":\s*(.*)", line)
+        option = re.fullmatch("(" + "|".join(GATE_OPTIONS) + r"):\s*(.*)", line)
         if option is None:
             spec.commands.append(line)
             continue

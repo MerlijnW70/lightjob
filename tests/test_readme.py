@@ -36,8 +36,7 @@ def code_blocks():
 
 
 def code_options():
-    group = re.search(r'\(([a-z-]+(?:\|[a-z-]+)+)\)', inspect.getsource(judge.parse_spec))
-    return group.group(1).split("|")
+    return list(judge.GATE_OPTIONS)
 
 
 def difference(what, documented, actual):

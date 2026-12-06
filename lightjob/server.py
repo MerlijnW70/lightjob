@@ -36,7 +36,7 @@ TOOLS = [
         "description": "Warn about a spec before posting it: what job_post would refuse, vague requirement words, "
                        "references to undefined items, tests of the scope no gate command runs, pinned (a spec name "
                        "a test compares to a literal) and enumeration (a new name beside a test listing its "
-                       "siblings). Reads the spec on disk and the repository at the commit; changes nothing.",
+                       "siblings) and option (a gate option written without its colon). Reads the spec on disk and the repository at the commit; changes nothing.",
         "inputSchema": {
             "type": "object",
             "properties": {
