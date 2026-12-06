@@ -3,7 +3,6 @@ import stat
 import sys
 import unittest
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_lightjob import JobCase, load_tests
@@ -70,9 +69,10 @@ class WarmCleanupTests(JobCase):
     def test_failed_removal_on_pay_keeps_the_payment_and_names_the_path(self):
         self.pass_job()
         warm = self.warm()
-        with mock.patch("lightjob.merging.remove_tree", return_value=f"cannot remove {warm}: busy") as removal:
-            payment = self.app.pay(self.job)
-        removal.assert_called_once_with(warm)
+        calls = []
+        self.app.remove_tree = lambda path: calls.append(path) or f"cannot remove {warm}: busy"
+        payment = self.app.pay(self.job)
+        self.assertEqual(calls, [warm])
         self.assertEqual(payment["cleanup"], f"cannot remove {warm}: busy")
         self.assertEqual(payment["freed_bytes"], 0)
         self.assertEqual(self.app.store.load_job(self.job)["payment"]["amount"], 10)
@@ -81,8 +81,8 @@ class WarmCleanupTests(JobCase):
 
     def test_failed_removal_on_close_keeps_the_closing(self):
         warm = self.warm()
-        with mock.patch("lightjob.merging.remove_tree", return_value=f"cannot remove {warm}: busy"):
-            result = self.app.close(self.job, "stop")
+        self.app.remove_tree = lambda path: f"cannot remove {warm}: busy"
+        result = self.app.close(self.job, "stop")
         self.assertEqual(result["cleanup"], f"cannot remove {warm}: busy")
         self.assertEqual(result["freed_bytes"], 0)
         self.assertEqual(self.app.store.load_job(self.job)["closed"]["reason"], "stop")

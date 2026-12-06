@@ -211,12 +211,14 @@ class Lightjob:
         self.store.save_job(job)
         return {**self.summary(job), **self._free_warm(job["id"])}
 
+    remove_tree = staticmethod(merging.remove_tree)
+
     def _free_warm(self, job_id):
         warm = self.store.job_dir(str(job_id)) / "warm"
         if not warm.exists():
             return {"freed_bytes": 0}
         size = sum(f.stat().st_size for f in warm.rglob("*") if f.is_file() and not f.is_symlink())
-        failure = merging.remove_tree(warm)
+        failure = self.remove_tree(warm)
         if failure:
             return {"freed_bytes": 0, "cleanup": failure}
         return {"freed_bytes": size}
