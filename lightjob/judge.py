@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import mutants
+from . import mutants, numbers
 from .store import LightjobError, sha256_file
 
 DEFAULT_TIMEOUT = 1800
@@ -784,6 +784,7 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root, mut
         refs = deviation_refs(line)
         items.append({"kind": "deviation", "file": "notes.md", "text": line, "refs": refs,
                       "unreferenced": not refs})
+    items += numbers.number_items(notes, numbers.read_delivered_log(delivery["tar"]), numbers.read_judge_logs(log_root))
     items += evidence_items
     for index, item in enumerate(items, start=1):
         item["id"] = f"item-{index}"
