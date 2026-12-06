@@ -179,6 +179,7 @@ class MergePassTests(MergeCase):
         self.assertGreaterEqual(command["seconds"], 0)
         attempt = Path(command["log"]).parents[1]
         self.assertEqual(attempt.parent, self.base / "state" / "jobs" / self.job / "merges")
+        self.assertTrue(attempt.name.startswith("2-"), attempt)
         self.assertEqual(sorted(p.name for p in attempt.iterdir()), ["logs"])
         self.assertNotIn("cleanup", result)
         self.assertEqual(result["attempt"], 2)

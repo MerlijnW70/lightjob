@@ -441,7 +441,7 @@ class Lightjob:
                                 f"{spec['commit']} is now {sha256_bytes(committed)}, the job was posted with "
                                 f"{spec['commit_sha256']}")
         root = self.store.job_dir(job["id"]) / "merges"
-        root.mkdir(parents=True, exist_ok=True)
+        root.mkdir(exist_ok=True)
         attempt = Path(tempfile.mkdtemp(prefix=f"{len(merges) + 1}-", dir=root))
         result = merging.merge_delivery(job, delivery, committed.decode("utf-8", errors="replace"), attempt)
         record = {"attempt": len(merges) + 1, "delivery": n, "delivery_sha256": delivery["sha256"],
