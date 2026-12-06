@@ -57,7 +57,7 @@ Errors come back as MCP tool results with `isError` true and a message saying wh
 
 ## State
 
-All state lives under a directory given by `--dir`, else by the environment variable `LIGHTJOB_DIR` when it is set and not empty, else `.lightjob` in the user's home directory; the server writes the absolute directory and its source to stderr at start: `jobs/<id>/job.json`, `jobs/<id>/deliveries/<n>/` (the copy, the tar and its sha256), `jobs/<id>/reports/<n>.json`, logs, and `ledger.json`. Writes are atomic: write a temporary file, then rename it.
+All state lives under a directory given by `--dir`, else by the environment variable `LIGHTJOB_DIR` when it is set and not empty, else `.lightjob` in the user's home directory; the server writes the absolute directory and its source to stderr at start: `jobs/<id>/job.json`, `jobs/<id>/deliveries/<n>/` (the copy, the tar and its sha256), `jobs/<id>/reports/<n>.json`, logs, and `ledger.json`. `job_pay` and `job_close` remove `jobs/<id>/warm` once their result is recorded and report `freed_bytes`; a removal that fails is reported as `cleanup` and does not undo the payment or closing. Writes are atomic: write a temporary file, then rename it.
 
 ## Tests
 

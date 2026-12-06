@@ -209,7 +209,17 @@ class Lightjob:
             raise LightjobError(f"job {job['id']} is {state}; only a job that is neither paid nor closed can be closed")
         job["closed"] = {"reason": reason, "closed": now()}
         self.store.save_job(job)
-        return self.summary(job)
+        return {**self.summary(job), **self._free_warm(job["id"])}
+
+    def _free_warm(self, job_id):
+        warm = self.store.job_dir(str(job_id)) / "warm"
+        if not warm.exists():
+            return {"freed_bytes": 0}
+        size = sum(f.stat().st_size for f in warm.rglob("*") if f.is_file() and not f.is_symlink())
+        failure = merging.remove_tree(warm)
+        if failure:
+            return {"freed_bytes": 0, "cleanup": failure}
+        return {"freed_bytes": size}
 
     def _open_job(self, job_id):
         job = self.store.load_job(str(job_id))
@@ -410,7 +420,7 @@ class Lightjob:
         self.store.save_ledger(ledger)
         job["payment"] = payment
         self.store.save_job(job)
-        return payment
+        return {**payment, **self._free_warm(job["id"])}
 
 
     @staticmethod

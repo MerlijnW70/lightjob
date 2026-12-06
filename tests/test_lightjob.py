@@ -591,7 +591,8 @@ class CloseTests(JobCase):
         before = datetime.now(timezone.utc).replace(microsecond=0)
         summary = self.app.close(self.job, "  no longer needed  ")
         after = datetime.now(timezone.utc)
-        self.assertEqual(summary, {"id": self.job, "title": "answer", "state": "closed", "rounds": 0, "bounty": 10})
+        self.assertEqual(summary, {"id": self.job, "title": "answer", "state": "closed", "rounds": 0, "bounty": 10,
+                                   "freed_bytes": 0})
         closed = self.app.store.load_job(self.job)["closed"]
         self.assertEqual(sorted(closed), ["closed", "reason"])
         self.assertEqual(closed["reason"], "no longer needed")
