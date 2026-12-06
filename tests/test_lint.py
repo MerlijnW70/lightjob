@@ -100,6 +100,7 @@ class CleanTests(LintCase):
     def test_a_clean_spec_gives_an_empty_list(self):
         self.assertEqual(self.app.lint(SPEC, str(self.repo), self.commit), [])
         self.assertEqual(self.run_lint(CLEAN), [])
+        self.assertEqual(self.tree.calls, 2)
 
     def test_lightjob_own_spec_has_no_untested_warning(self):
         found = self.app.lint("docs/spec-lint.md", str(ROOT), "HEAD")
@@ -384,7 +385,9 @@ class OutsideTests(LintCase):
 
     def test_a_missing_object_reads_as_nothing(self):
         self.tree.sizes["gone.txt"] = 3
-        self.assertEqual(self.tree.read(["gone.txt", "src/store.py"]), {"src/store.py": "x = 1\n"})
+        self.tree.sizes["bad\nname"] = 3
+        self.assertEqual(self.tree.read(["gone.txt", "bad\nname", "src/store.py"]), {"src/store.py": "x = 1\n"})
+        self.assertEqual(sorted(self.tree.reads), ["gone.txt", "src/store.py"])
 
     def test_is_name(self):
         self.assertTrue(lint.is_name("a::b", set()))

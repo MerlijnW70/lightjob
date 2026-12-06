@@ -155,7 +155,7 @@ def fault_line(rows, message):
                 return number
     block = BLOCK_NAME.search(message)
     for number, line, _ in rows:
-        if block and line.strip().startswith("```" + block.group(1)):
+        if block and line.startswith("```" + block.group(1)):
             return number
     return 1
 
@@ -270,7 +270,7 @@ def runs(commands, path):
 
 def untested_warnings(tree, rows, scope, commands):
     stems = {PurePosixPath(path).stem for path in tree.paths if any(r.match(path) for r in scope)} - SKIP_STEMS
-    line = next((number for number, text, _ in rows if text.strip().startswith("```lightjob-gate")), 1)
+    line = next(number for number, text, _ in rows if text.startswith("```lightjob-gate"))
     tests = [path for path in tree.paths if is_test_file(path)]
     texts = tree.read(tests)
     found = []
