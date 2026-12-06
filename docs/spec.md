@@ -14,6 +14,12 @@ One developer hands small, written build jobs to AI workers, judges each deliver
 
 `job_question` records a question (`q1`, `q2`, ...) on a job that is neither closed nor paid. `job_answer` records the answer; with `spec` and `commit` together it pins a new spec version after the same checks `job_post` makes, and clears the job's mutant cache. Each version keeps `rel`, `path`, `commit`, `sha256`, `commit_sha256` and the time it was pinned; a job written before versions has one, made from its `spec` and `commit`. Each delivery records the version that was current when it was made, and `job_judge` judges it against that version's commit and text. `job_verdict` refuses a pass while any question is open.
 
+## Evidence
+
+A spec may hold a fenced block `lightjob-evidence`, one item a line: `<path>: <what it must show>`, split at the first `": "`. The path is relative to the delivery's `evidence/` directory and uses `/`. `job_post` refuses a block with no item, and a line whose path leaves `evidence/` (a `..` part with `/` or `\`, or an absolute path such as `/x`, `\x`, `C:\x`, `C:x` or `\\host\x`) or is listed twice. `job_brief` shows the listed files and that they go in `evidence/` of the delivery.
+
+When the delivery's spec version has the block, `job_judge` adds a check `evidence`, whether or not the patches apply. It reads each listed file from the delivery's tar (exact case) and fails when one is missing, empty or over 20 MiB, naming it. Every listed file present becomes an open item of kind `evidence` with `file`, `text` (the line's description), the file's `sha256` and its absolute `path` in the job store. The MCP answer of `job_judge` lists them under `evidence` and returns each png, jpg or gif among them as image content. `job_verdict` refuses a pass when the `evidence` check failed, and refuses an accepting answer to an `evidence` item whose `why` is shorter than 20 characters or repeats the line's description.
+
 ## Strict judge (`job_judge`)
 
 The spec file must hold two fenced blocks. `lightjob-scope` lists the paths a delivery may change, one glob per line. `lightjob-gate` lists the commands to run, one per line, all of which must exit 0. `job_judge`:
@@ -28,7 +34,7 @@ The spec file must hold two fenced blocks. `lightjob-scope` lists the paths a de
 `job_verdict(job, pass, reason, answers)` takes `answers`: one entry per open item id, each with `accept` true or false and a non-empty `why`. It refuses a pass that is missing any of these:
 
 - a judge report for the latest delivery;
-- passed apply, scope and gate checks;
+- passed apply, scope and gate checks, and a passed evidence check when the spec has the block;
 - an answer for every open item, with every one accepted.
 
 A fail needs a non-empty reason. A verdict always names the delivery sha256 it judges.

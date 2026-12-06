@@ -1,3 +1,4 @@
+import hashlib
 import os
 import re
 import shutil
@@ -213,6 +214,10 @@ FENCE_LINE = re.compile(r"\s{0,3}```")
 HEADING_LINE = re.compile(r"\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
 ITEM_REF = re.compile(r"\b[RE][0-9]+\b")
 EXAMPLE_SPLIT = " => "
+EVIDENCE_SPLIT = ": "
+EVIDENCE_DIR = "evidence/"
+EVIDENCE_LIMIT = 20 * 1024 * 1024
+DRIVE = re.compile(r"[A-Za-z]:")
 
 
 def spec_items(text, heading, letter):
@@ -256,6 +261,62 @@ def parse_examples(text):
             )
         examples.append({"call": call.strip(), "expect": expect.strip()})
     return examples
+
+
+def evidence_path_fault(path):
+    if path.startswith(("/", "\\")) or DRIVE.match(path):
+        return "is absolute"
+    if ".." in re.split(r"[/\\]", path):
+        return "leaves evidence/"
+    return None
+
+
+def parse_evidence(text):
+    lines = fenced_block(text, "lightjob-evidence")
+    if lines is None:
+        return None
+    if not lines:
+        raise LightjobError("the ```lightjob-evidence block holds no item; add one <path>: <what it must show> "
+                            "per line, or remove the block")
+    items = []
+    for line in lines:
+        path, sep, what = line.partition(EVIDENCE_SPLIT)
+        path, what = path.strip(), what.strip()
+        if not sep or not path or not what:
+            raise LightjobError(f"the ```lightjob-evidence line {line!r} is malformed; write <path>: <what it "
+                                "must show>")
+        fault = evidence_path_fault(path)
+        if fault:
+            raise LightjobError(f"the ```lightjob-evidence line {line!r} {fault}: its path must stay inside the "
+                                "delivery's evidence/ directory")
+        if path in [item["file"] for item in items]:
+            raise LightjobError(f"the ```lightjob-evidence line {line!r} lists {path} twice")
+        items.append({"file": path, "text": what})
+    return items
+
+
+def evidence_check(tar_path, items, files_root):
+    with tarfile.open(tar_path) as tar:
+        members = {m.name: m for m in tar.getmembers() if m.isfile()}
+        files = []
+        found = []
+        for item in items:
+            member = members.get(EVIDENCE_DIR + item["file"])
+            if member is None:
+                files.append({"file": item["file"], "fault": "missing"})
+                continue
+            digest = hashlib.file_digest(tar.extractfile(member), "sha256").hexdigest()
+            row = {"file": item["file"], "size": member.size, "sha256": digest}
+            if member.size == 0:
+                row["fault"] = "empty"
+            elif member.size > EVIDENCE_LIMIT:
+                row["fault"] = f"over {EVIDENCE_LIMIT} bytes"
+            files.append(row)
+            found.append({"kind": "evidence", "file": item["file"], "text": item["text"], "sha256": digest,
+                          "path": str(Path(files_root) / EVIDENCE_DIR / item["file"])})
+    faults = [f"{row['file']} is {row['fault']}" for row in files if "fault" in row]
+    detail = "; ".join(faults) if faults else f"{len(files)} evidence file(s) present"
+    return {"passed": not faults, "detail": detail, "files": files}, found
 
 
 def parse_brief(text):
@@ -645,6 +706,7 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root, mut
     patch_dir = work / "patches"
     patch_dir.mkdir()
     patches, notes = unpack_delivery(delivery["tar"], patch_dir)
+    evidence = parse_evidence(spec_text)
     clone, clone_record = prepare_clone(job, gate, work, warm_root)
     siblings = prepare_siblings(job, gate, clone, clone_record["reused"])
 
@@ -696,6 +758,9 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root, mut
         if gate.mutants is not None:
             checks["mutants"] = {"passed": False, "detail": not_run, "n": gate.mutants}
 
+    evidence_items = []
+    if evidence is not None:
+        checks["evidence"], evidence_items = evidence_check(delivery["tar"], evidence, delivery["files"])
     items = [{"kind": "shortcut", **hit} for hit in hits]
     items += [{"kind": "comment", **hit} for hit in comments]
     items += mutant_items
@@ -703,6 +768,7 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root, mut
         refs = deviation_refs(line)
         items.append({"kind": "deviation", "file": "notes.md", "text": line, "refs": refs,
                       "unreferenced": not refs})
+    items += evidence_items
     for index, item in enumerate(items, start=1):
         item["id"] = f"item-{index}"
     return {"checks": checks, "open_items": items, "work": str(work), "clone": clone_record,

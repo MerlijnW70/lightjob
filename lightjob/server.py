@@ -1,4 +1,5 @@
 import argparse
+import base64
 import json
 import sys
 import traceback
@@ -158,6 +159,7 @@ TOOLS = [
 TOOL_NAMES = {tool["name"]: tool for tool in TOOLS}
 TAIL_LINES = 20
 TEXT_LIMIT = 120
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif"}
 
 
 def dumps(value):
@@ -199,7 +201,22 @@ def judge_answer(report):
             checks[name]["failed"] = failed_detail(name, check)
     gate = [[c["exit_code"], c["seconds"]] for c in report["checks"]["gate"]["commands"]]
     items = [[i["id"], i["kind"], i["file"], i.get("line"), i["text"][:TEXT_LIMIT]] for i in report["open_items"]]
-    return {"passed": report["passed"], "checks": checks, "gate": gate, "open_items": items, "report": report["path"]}
+    answer = {"passed": report["passed"], "checks": checks, "gate": gate, "open_items": items, "report": report["path"]}
+    evidence = [{"id": i["id"], "file": i["file"], "sha256": i["sha256"], "path": i["path"]}
+                for i in report["open_items"] if i["kind"] == "evidence"]
+    if evidence:
+        answer["evidence"] = evidence
+    return answer
+
+
+def evidence_images(value):
+    images = []
+    for item in value.get("evidence", []):
+        kind = IMAGE_TYPES.get(Path(item["file"]).suffix.lower())
+        if kind is not None:
+            data = base64.b64encode(Path(item["path"]).read_bytes()).decode("ascii")
+            images.append({"type": "image", "data": data, "mimeType": kind})
+    return images
 
 
 def call_tool(app, name, args):
@@ -247,7 +264,10 @@ def tool_result(app, params):
         value = call_tool(app, name, args)
     except LightjobError as exc:
         return error_content(str(exc))
-    return {"content": [{"type": "text", "text": dumps(value)}], "isError": False}
+    content = [{"type": "text", "text": dumps(value)}]
+    if name == "job_judge":
+        content += evidence_images(value)
+    return {"content": content, "isError": False}
 
 
 def error_content(message):

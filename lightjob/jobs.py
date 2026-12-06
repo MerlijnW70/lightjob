@@ -26,6 +26,7 @@ RULES = (
 SPEC_KEYS = ("path", "rel", "sha256", "commit_sha256")
 FINAL_MESSAGE = "Final message: the delivery sha256, the gate result, the deviations. Nothing else."
 GATE_TAIL = 30
+EVIDENCE_WHY = 20
 
 
 def now():
@@ -102,6 +103,7 @@ class Lightjob:
         text = committed.decode("utf-8", errors="replace")
         judge.parse_spec(text)
         judge.check_brief(text)
+        judge.parse_evidence(text)
         context.context_items(repo_path, sha, context.parse_context(text) or [])
         return {"rel": rel, "path": str(spec_path), "commit": sha, "sha256": sha256_file(spec_path),
                 "commit_sha256": sha256_bytes(committed), "pinned": now()}
@@ -289,6 +291,7 @@ class Lightjob:
             unknown = sorted(set(answers) - ids)
             if unknown:
                 raise LightjobError(f"answers name ids not in the report of delivery {n}: {', '.join(unknown)}")
+            self._check_evidence_answers(report, answers)
 
         if passed:
             questions = self.open_questions(job)
@@ -297,7 +300,7 @@ class Lightjob:
                                     "job_answer first")
             if report is None or report["delivery_sha256"] != delivery["sha256"]:
                 raise LightjobError(f"no judge report for delivery {n}; call job_judge first")
-            failed = [name for name in ("apply", "scope", "gate", "repeat")
+            failed = [name for name in ("apply", "scope", "gate", "repeat", "evidence")
                       if name in report["checks"] and not report["checks"][name]["passed"]]
             if failed:
                 raise LightjobError(f"a pass is refused: the {', '.join(failed)} check(s) failed; record a fail instead")
@@ -327,6 +330,19 @@ class Lightjob:
         job["verdicts"].append(record)
         self.store.save_job(job)
         return {"job": job["id"], "verdict": record}
+
+    @staticmethod
+    def _check_evidence_answers(report, answers):
+        for item in report["open_items"]:
+            answer = answers.get(item["id"])
+            if item["kind"] != "evidence" or answer is None or not answer["accept"]:
+                continue
+            why = answer["why"]
+            if len(why) < EVIDENCE_WHY or why.casefold() == item["text"].strip().casefold():
+                raise LightjobError(
+                    f"answer {item['id']}: accepting the evidence {item['file']} needs a why of at least "
+                    f"{EVIDENCE_WHY} characters that says what the file shows, not the line's description"
+                )
 
     @staticmethod
     def _check_answers(answers):
@@ -393,6 +409,14 @@ class Lightjob:
             extra["questions"] = self.question_rows(job)
         if len(self.versions(job)) > 1:
             extra["versions"] = self.version_rows(job)
+        evidence = judge.parse_evidence(text)
+        directory = {"patches/": patches, "notes.md": "what was built, the gate result and a Deviations section",
+                     "gate.log": "the output of the gate commands"}
+        files = "notes.md and gate.log"
+        if evidence is not None:
+            extra["evidence"] = {"directory": judge.EVIDENCE_DIR, "files": evidence}
+            directory[judge.EVIDENCE_DIR] = "each file the evidence block lists, at its path under evidence/"
+            files = f"notes.md, gate.log and {judge.EVIDENCE_DIR} with " + ", ".join(i["file"] for i in evidence)
         return {
             "job": job["id"],
             "title": job["title"],
@@ -410,12 +434,11 @@ class Lightjob:
             **extra,
             "rules": list(RULES),
             "deliver": {
-                "directory": {"patches/": patches, "notes.md": "what was built, the gate result and a Deviations "
-                              "section", "gate.log": "the output of the gate commands"},
+                "directory": directory,
                 "patches": patches,
                 "call": {"tool": "job_deliver", "arguments": {"job": job["id"], "dir": "<the delivery directory>"}},
                 "text": f"Build on commit {job['commit']}. Make a directory holding patches/ from {patches}, "
-                        "notes.md and gate.log, "
+                        f"{files}, "
                         f"then call job_deliver(job=\"{job['id']}\", dir=<that directory>). {FINAL_MESSAGE}",
             },
             "rounds": self.rounds(job),
