@@ -152,14 +152,14 @@ class StateTests(ResumeCase):
         del job["merge_due"]
         self.app.store.save_job(job)
         self.assertEqual(self.next_of(), {"tool": None, "who": None, "why": "the job is paid for delivery 1"})
-        self.assertEqual(self.app.resume(), {"jobs": []})
+        self.assertEqual(self.app.resume(), {"jobs": [], "drafts": []})
 
     def test_a_closed_job_is_finished(self):
         self.app.close(self.job, "not needed")
         answer = self.resumed()
         self.assertEqual(answer["closed_reason"], "not needed")
         self.assertEqual(answer["next"], {"tool": None, "who": None, "why": "the job is closed: not needed"})
-        self.assertEqual(self.app.resume(), {"jobs": []})
+        self.assertEqual(self.app.resume(), {"jobs": [], "drafts": []})
 
     def test_an_open_question_comes_first(self):
         self.app.question(self.job, "which base?")
@@ -275,8 +275,8 @@ class ArgumentTests(ResumeCase):
                 self.assertEqual(str(resume.exception), str(status.exception))
 
     def test_an_empty_state_directory_has_no_jobs(self):
-        self.assertEqual(Lightjob(self.base / "none").resume(), {"jobs": []})
-        self.assertEqual(Lightjob(self.base / "none").resume(repo=str(self.repo)), {"jobs": []})
+        self.assertEqual(Lightjob(self.base / "none").resume(), {"jobs": [], "drafts": []})
+        self.assertEqual(Lightjob(self.base / "none").resume(repo=str(self.repo)), {"jobs": [], "drafts": []})
 
     def test_an_unreadable_job_raises_as_status_does(self):
         (self.base / "state" / "jobs" / self.job / "job.json").write_text("{broken", encoding="utf-8")
@@ -472,14 +472,14 @@ class MergeDueTests(test_merge.MergeCase):
         self.assertIs(self.due(), False)
         self.assertEqual(self.app.resume(self.job)["next"], {
             "tool": None, "who": None, "why": "the job is paid for delivery 1"})
-        self.assertEqual(self.app.resume(), {"jobs": []})
+        self.assertEqual(self.app.resume(), {"jobs": [], "drafts": []})
 
     def test_merge_then_pay(self):
         self.assertTrue(self.app.merge(self.job)["merged"])
         self.assertIs(self.due(), False)
         self.app.pay(self.job)
         self.assertIs(self.due(), False)
-        self.assertEqual(self.app.resume(), {"jobs": []})
+        self.assertEqual(self.app.resume(), {"jobs": [], "drafts": []})
 
     def test_a_failed_merge_leaves_the_merge_due(self):
         self.step(test_merge.EXIT_3)
@@ -504,7 +504,7 @@ class MergeDueTests(test_merge.MergeCase):
         job = self.app.store.load_job(self.job)
         del job["merge_due"]
         self.app.store.save_job(job)
-        self.assertEqual(self.app.resume(), {"jobs": []})
+        self.assertEqual(self.app.resume(), {"jobs": [], "drafts": []})
         self.assertIsNone(self.app.resume(self.job)["next"]["tool"])
 
     def test_pay_keeps_its_answer(self):

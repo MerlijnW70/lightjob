@@ -157,11 +157,24 @@ TOOLS = [
     {
         "name": "job_close",
         "description": "Close a job that is not paid, with a reason; a closed job takes no delivery, judging, "
-                       "verdict, payment or gate run.",
+                       "verdict, payment or gate run. With paused true the close can be undone by job_reopen.",
         "inputSchema": {
             "type": "object",
-            "properties": {"job": JOB, "reason": {"type": "string", "description": "Why the job is closed."}},
+            "properties": {"job": JOB, "reason": {"type": "string", "description": "Why the job is closed."},
+                           "paused": {"type": "boolean", "description": "Close the job as paused so job_reopen can "
+                                                                         "take it up again."}},
             "required": ["job", "reason"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "job_reopen",
+        "description": "Reopen a job that was closed with paused true; it returns to the state it had before it "
+                       "was closed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job": JOB},
+            "required": ["job"],
             "additionalProperties": False,
         },
     },
@@ -219,8 +232,9 @@ TOOLS = [
     {
         "name": "job_resume",
         "description": "The next action from stored state: with job, its state, open questions and items and who "
-                       "calls which tool next; without job, every unfinished job with its next action, optionally "
-                       "only those of one repo. Changes nothing.",
+                       "calls which tool next; without job, every unfinished job, paused jobs included, with its next "
+                       "action, and the drafts linted but not posted, optionally only those of one repo. Changes "
+                       "nothing.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -329,7 +343,9 @@ def call_tool(app, name, args):
     if name == "job_gate":
         return app.gate(args.get("job"), args.get("dir"), args.get("full", False))
     if name == "job_close":
-        return app.close(args.get("job"), args.get("reason"))
+        return app.close(args.get("job"), args.get("reason"), args.get("paused", False))
+    if name == "job_reopen":
+        return app.reopen(args.get("job"))
     if name == "job_question":
         return app.question(args.get("job"), args.get("text"))
     if name == "job_answer":
@@ -352,7 +368,7 @@ def tool_result(app, params):
     name = params.get("name")
     args = params.get("arguments") or {}
     if name not in TOOL_NAMES:
-        return error_content(f"unknown tool {name!r}; tools/list gives the sixteen job_ tools")
+        return error_content(f"unknown tool {name!r}; tools/list gives the seventeen job_ tools")
     if not isinstance(args, dict):
         return error_content("arguments must be an object")
     allowed = set(TOOL_NAMES[name]["inputSchema"]["properties"])

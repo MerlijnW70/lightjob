@@ -80,9 +80,10 @@ Antigravity:
 | `job_merge` | Apply a passed delivery's patches to the repository if the merge commands pass in a clone. |
 | `job_question` | Ask the poster a question about a job. |
 | `job_answer` | Answer a question; with spec and commit, pin a new spec version. |
-| `job_close` | Close a job that is not paid, with a reason. |
+| `job_close` | Close a job that is not paid, with a reason; with `paused` true, `job_reopen` can take it up again. |
+| `job_reopen` | Reopen a job that was closed with `paused` true. |
 | `job_note` | Keep a note beside a job of any state; notes are context only, `job_resume` lists the newest five. |
-| `job_resume` | The next action from stored state: with `job`, its open questions and items and who calls which tool next; without, every unfinished job, optionally of one `repo`. |
+| `job_resume` | The next action from stored state: with `job`, its open questions and items and who calls which tool next; without, every unfinished job (paused ones too) and every draft linted but not posted, optionally of one `repo`. |
 | `job_status` | List all jobs, or give the full history of one. |
 
 ## Spec format

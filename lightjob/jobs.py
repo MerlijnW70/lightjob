@@ -143,7 +143,36 @@ class Lightjob:
             "payment": None,
         }
         self.store.save_job(job)
-        return {**self.summary(job), "warnings": warnings}
+        answer = {**self.summary(job), "warnings": warnings}
+        draft = self.draft_path(repo_path, version["rel"])
+        try:
+            os.remove(draft)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            answer["draft_left"] = str(draft)
+        return answer
+
+    def draft_path(self, repo_path, rel):
+        key = sha256_bytes(f"{os.path.normcase(str(repo_path))}\n{rel}".encode("utf-8"))
+        return self.store.root / "drafts" / f"{key}.json"
+
+    def drafts(self, repo=None):
+        folder = self.store.root / "drafts"
+        found = []
+        if folder.is_dir():
+            for path in folder.glob("*.json"):
+                try:
+                    draft = read_json(path)
+                except ValueError:
+                    continue
+                if repo is not None and not same_path(draft["repo"], repo):
+                    continue
+                if not (Path(draft["repo"]) / draft["rel"]).is_file():
+                    draft["missing"] = True
+                found.append(draft)
+        found.sort(key=lambda d: (d["linted"], d["repo"], d["rel"]))
+        return found
 
     @staticmethod
     def _repo(repo):
@@ -185,7 +214,11 @@ class Lightjob:
         repo_path = self._repo(repo)
         sha = self._commit(repo_path, commit)
         spec_path, rel = self._spec_file(repo_path, spec)
-        return lint.lint(repo_path, sha, rel, spec_path.read_bytes())
+        warnings = lint.lint(repo_path, sha, rel, spec_path.read_bytes())
+        draft = {"repo": str(repo_path), "rel": rel, "commit": sha,
+                 "linted": self.clock().isoformat(timespec="microseconds"), "warnings": len(warnings)}
+        write_atomic(self.draft_path(repo_path, rel), json.dumps(draft).encode("utf-8"))
+        return warnings
 
     def check_spec(self, repo_path, commit, spec):
         sha = self._commit(repo_path, commit)
@@ -309,16 +342,33 @@ class Lightjob:
             )
 
 
-    def close(self, job_id, reason):
+    def close(self, job_id, reason, paused=False):
         job = self.store.load_job(str(job_id))
         self._not_judging(job)
         reason = _text(reason, "reason")
+        if not isinstance(paused, bool):
+            raise LightjobError(f"paused must be true or false, got {paused!r}")
         state = self.state(job)
         if state in ("paid", "closed"):
             raise LightjobError(f"job {job['id']} is {state}; only a job that is neither paid nor closed can be closed")
         job["closed"] = {"reason": reason, "closed": now()}
+        if paused:
+            job["closed"]["paused"] = True
         self.store.save_job(job)
         return {**self.summary(job), **self._free_warm(job["id"])}
+
+    def reopen(self, job_id):
+        job = self.store.load_job(str(job_id))
+        state = self.state(job)
+        if state != "closed":
+            raise LightjobError(f"job {job['id']} is {state}; only a paused job that is closed can be reopened")
+        closed = job["closed"]
+        if closed.get("paused") is not True:
+            raise LightjobError(f"job {job['id']} is closed, not paused; close it with paused true to reopen it later")
+        job["reopened"] = [*job.get("reopened", []), {**closed, "reopened": now()}]
+        del job["closed"]
+        self.store.save_job(job)
+        return self.summary(job)
 
     remove_tree = staticmethod(merging.remove_tree)
 
@@ -971,12 +1021,13 @@ class Lightjob:
                 if repo is not None and not same_path(job["repo"], repo):
                     continue
                 state = self.state(job)
-                if state == "closed" or (state == "paid" and not job.get("merge_due", False)):
+                paused = state == "closed" and job["closed"].get("paused") is True
+                if (state == "closed" and not paused) or (state == "paid" and not job.get("merge_due", False)):
                     continue
                 jobs.append({"id": job["id"], "title": cut(job["title"], TITLE_CUT), "state": state,
                              "repo": job["repo"], "next": self.next_action(job, state),
                              "notes": len(self.notes(job))})
-            return {"jobs": jobs}
+            return {"jobs": jobs, "drafts": self.drafts(repo)}
         job = self.store.load_job(str(job_id))
         state = self.state(job)
         versions = self.versions(job)
@@ -1028,6 +1079,8 @@ class Lightjob:
 
         deliveries = job["deliveries"]
         n = deliveries[-1]["n"] if deliveries else None
+        if state == "closed" and job["closed"].get("paused") is True:
+            return step("job_reopen", "poster", f"paused: {cut(job['closed']['reason'], REASON_CUT)}")
         if state == "closed":
             return step(None, None, f"the job is closed: {cut(job['closed']['reason'], REASON_CUT)}")
         if state == "paid" and job.get("merge_due", False):
