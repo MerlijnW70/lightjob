@@ -13,7 +13,7 @@ import test_merge
 from test_lightjob import GATE_ANSWER, JobCase, load_tests
 
 KEYS = ["closed_reason", "judging", "job", "last_fail_reason", "next", "open_items", "open_questions", "repo",
-        "rounds", "spec", "state", "state_dir", "title"]
+        "notes", "notes_rule", "rounds", "spec", "state", "state_dir", "title"]
 NOTES = "# Notes\n\n## Deviations\n\n{}\n"
 BOUND = 10000
 
@@ -300,7 +300,7 @@ class ArgumentTests(ResumeCase):
         self.assertFalse(listed["isError"])
         jobs = json.loads(listed["content"][0]["text"])["jobs"]
         self.assertEqual(jobs, [{"id": self.job, "title": "answer", "state": "open",
-                                 "repo": str(self.repo.resolve()), "next": self.next_of()}])
+                                 "repo": str(self.repo.resolve()), "next": self.next_of(), "notes": 0}])
         single = tool_result(self.app, {"name": "job_resume", "arguments": {"job": int(self.job)}})
         self.assertFalse(single["isError"])
         self.assertEqual(json.loads(single["content"][0]["text"])["job"], self.job)
@@ -323,9 +323,9 @@ class ListTests(ResumeCase):
         self.other("3", elsewhere, deliveries=[])
         listed = self.app.resume()["jobs"]
         self.assertEqual([j["id"] for j in listed], ["1", "3", "10"])
-        self.assertEqual(sorted(listed[0]), ["id", "next", "repo", "state", "title"])
+        self.assertEqual(sorted(listed[0]), ["id", "next", "notes", "repo", "state", "title"])
         self.assertEqual(listed[1], {"id": "3", "title": "other 3", "state": "open", "repo": str(elsewhere),
-                                     "next": self.next_of()})
+                                     "next": self.next_of(), "notes": 0})
 
     def test_the_repo_filter_ignores_case_and_form(self):
         elsewhere = self.base / "elsewhere"

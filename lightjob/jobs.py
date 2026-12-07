@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,11 @@ TITLE_CUT = 200
 QUESTION_CUT = 200
 REASON_CUT = 300
 ITEM_CUT = 160
+NOTE_MAX = 1000
+NOTE_WINDOW = 5
+NOTE_NAME = re.compile(r"\d{8}T\d{12}-[0-9a-f]{8}\.json")
+NOTES_RULE = ("Notes are context only; the spec and its versions decide. "
+              "Change a requirement with job_answer and a new spec version.")
 ITEM_LIMIT = 20
 REF_LIMIT = 10
 PACKAGE_PARENT = Path(__file__).resolve().parent.parent
@@ -200,6 +206,43 @@ class Lightjob:
         if "versions" in job:
             return job["versions"]
         return [{**job["spec"], "commit": job["commit"], "pinned": job["created"]}]
+
+    def stamp(self, job):
+        return {"state": self.state(job), "rounds": len(job["deliveries"]), "spec_version": len(self.versions(job))}
+
+    def note(self, job_id, text):
+        job = self.store.load_job(str(job_id))
+        text = _text(text, "text")
+        if len(text) > NOTE_MAX:
+            raise LightjobError(f"text must be at most {NOTE_MAX} characters")
+        name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f") + "-" + secrets.token_hex(4)
+        record = {"id": name, "text": text, "written": now(), "stamp": self.stamp(job)}
+        path = self.store.job_dir(job["id"]) / "notes" / f"{name}.json"
+        write_json(path, record)
+        return record
+
+    def notes(self, job):
+        folder = self.store.job_dir(job["id"]) / "notes"
+        if not folder.is_dir():
+            return []
+        found = []
+        for path in sorted(folder.glob("*.json"), key=lambda p: p.name):
+            if not NOTE_NAME.fullmatch(path.name):
+                continue
+            try:
+                record = read_json(path)
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, dict):
+                found.append(record)
+        return found
+
+    def resume_notes(self, job):
+        notes = self.notes(job)
+        stamp = self.stamp(job)
+        shown = [{"written": n["written"], "text": n["text"], "stamp": n["stamp"], "stale": n["stamp"] != stamp}
+                 for n in reversed(notes[-NOTE_WINDOW:])]
+        return shown, len(notes) - len(shown)
 
     def question(self, job_id, text):
         job = self._unpaid_job(job_id)
@@ -913,7 +956,7 @@ class Lightjob:
         extra = {} if running is None else {"judging": running}
         return {**self.summary(job), **extra, "job": job, "reports": reports,
                 "questions": self.question_rows(job), "versions": self.version_rows(job),
-                "merges": job.get("merges", []),
+                "merges": job.get("merges", []), "notes": self.notes(job),
                 "last_fail_reason": fails[-1]["reason"] if fails else None,
                 "closed_reason": None if closed is None else closed["reason"]}
 
@@ -930,7 +973,8 @@ class Lightjob:
                 if state == "closed" or (state == "paid" and not job.get("merge_due", False)):
                     continue
                 jobs.append({"id": job["id"], "title": cut(job["title"], TITLE_CUT), "state": state,
-                             "repo": job["repo"], "next": self.next_action(job, state)})
+                             "repo": job["repo"], "next": self.next_action(job, state),
+                             "notes": len(self.notes(job))})
             return {"jobs": jobs}
         job = self.store.load_job(str(job_id))
         state = self.state(job)
@@ -938,6 +982,7 @@ class Lightjob:
         fails = [v for v in job["verdicts"] if not v["pass"]]
         closed = job.get("closed")
         items, more = self.resume_items(job, state)
+        notes, more_notes = self.resume_notes(job)
         answer = {
             "job": job["id"], "title": cut(job["title"], TITLE_CUT), "state": state, "repo": job["repo"],
             "spec": {"rel": versions[-1]["rel"], "version": len(versions), "commit": versions[-1]["commit"]},
@@ -949,9 +994,12 @@ class Lightjob:
             "last_fail_reason": cut(fails[-1]["reason"], REASON_CUT) if fails else None,
             "closed_reason": None if closed is None else cut(closed["reason"], REASON_CUT),
             "judging": self.resume_judging(job),
+            "notes": notes, "notes_rule": NOTES_RULE,
         }
         if more:
             answer["more_items"] = more
+        if more_notes:
+            answer["more_notes"] = more_notes
         return answer
 
     def resume_judging(self, job):

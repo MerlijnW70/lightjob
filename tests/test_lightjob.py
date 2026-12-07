@@ -1131,7 +1131,7 @@ class McpTests(unittest.TestCase):
                 listed = ask({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
                 names = sorted(t["name"] for t in listed["result"]["tools"])
                 self.assertEqual(names, ["job_answer", "job_brief", "job_close", "job_deliver", "job_gate", "job_inspect",
-                                         "job_judge", "job_lint", "job_merge", "job_pay", "job_post", "job_question", "job_resume",
+                                         "job_judge", "job_lint", "job_merge", "job_note", "job_pay", "job_post", "job_question", "job_resume",
                                          "job_status",
                                          "job_verdict"])
                 called = ask({"jsonrpc": "2.0", "id": 3, "method": "tools/call",

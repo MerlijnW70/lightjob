@@ -177,6 +177,17 @@ TOOLS = [
         },
     },
     {
+        "name": "job_note",
+        "description": "Keep a decision or remark beside a job, of any state; notes are context only and the spec "
+                       "decides. job_resume lists the newest five.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job": JOB, "text": {"type": "string", "description": "The note, 1 to 1000 characters."}},
+            "required": ["job", "text"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "job_answer",
         "description": "Answer a question of a job; with spec and commit together, pin a new spec version that "
                        "later deliveries are judged against.",
@@ -330,6 +341,8 @@ def call_tool(app, name, args):
         return brief_answer(app.brief(args.get("job")))
     if name == "job_inspect":
         return app.inspect(args.get("job"), args.get("item"), args.get("diff"), args.get("file"))
+    if name == "job_note":
+        return app.note(args.get("job"), args.get("text"))
     if name == "job_resume":
         return app.resume(args.get("job"), args.get("repo"))
     return app.status(args.get("job"))
@@ -339,7 +352,7 @@ def tool_result(app, params):
     name = params.get("name")
     args = params.get("arguments") or {}
     if name not in TOOL_NAMES:
-        return error_content(f"unknown tool {name!r}; tools/list gives the fifteen job_ tools")
+        return error_content(f"unknown tool {name!r}; tools/list gives the sixteen job_ tools")
     if not isinstance(args, dict):
         return error_content("arguments must be an object")
     allowed = set(TOOL_NAMES[name]["inputSchema"]["properties"])
