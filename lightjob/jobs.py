@@ -983,7 +983,28 @@ class Lightjob:
             "commands": [{"command": r["command"], "exit_code": r["exit_code"], "seconds": r["seconds"],
                           "log": r["log"]} for r in results]})
         self._record_clone(job["id"], clone, head)
-        return {"gate": speed, "commands": rows}
+        answer = {"gate": speed, "commands": rows}
+        preflight = self._preflight(job, gate, clone, head)
+        if preflight is not None:
+            answer["preflight"] = preflight
+        return answer
+
+    @staticmethod
+    def _preflight(job, gate, clone, head):
+        if head == job["commit"]:
+            return None
+        names = judge.git(["diff", "--name-only", "--no-renames", "-z", job["commit"], "HEAD"], cwd=clone).stdout
+        outside = judge.outside_scope([p for p in names.split("\0") if p], gate.scope)
+        diff = judge.git(
+            ["diff", judge.DIFF_CONTEXT, "--no-color", "--no-ext-diff", "--no-renames",
+             "--src-prefix=a/", "--dst-prefix=b/", job["commit"], "HEAD"],
+            cwd=clone,
+        ).stdout
+        shortcuts = judge.shortcut_hits(diff)
+        comments = [] if gate.comments_allowed else judge.comment_hits(diff)
+        if not outside and not shortcuts and not comments:
+            return None
+        return {"outside": outside, "shortcuts": shortcuts, "comments": comments}
 
     def _record_clone(self, job_id, clone, head):
         write_atomic(self.store.job_dir(job_id) / "clone.json",
