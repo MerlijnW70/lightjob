@@ -414,8 +414,8 @@ def print_resume(root, repo, stdout):
         return
 
 
-def prune_text(app, dry_run=False):
-    result = app.prune(dry_run=dry_run)
+def prune_text(app, dry_run=False, clones=False):
+    result = app.prune(dry_run=dry_run, clones=clones)
     dirs = result["dirs"]
     errors = result["errors"]
     if dirs == 0 and not errors:
@@ -430,8 +430,8 @@ def prune_text(app, dry_run=False):
     return "\n".join(lines) + "\n", bool(errors)
 
 
-def print_prune(root, dry_run, stdout):
-    text, had_errors = prune_text(Lightjob(root), dry_run=dry_run)
+def print_prune(root, dry_run, stdout, clones=False):
+    text, had_errors = prune_text(Lightjob(root), dry_run=dry_run, clones=clones)
     encoding = getattr(stdout, "encoding", None) or "utf-8"
     text = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
     stdout.write(text)
@@ -537,11 +537,15 @@ def main(argv=None, stdout=None, stderr=None):
                         help="remove finished judge work directories and exit; speaks no MCP")
     parser.add_argument("--dry-run", action="store_true",
                         help="with --prune: report what would be removed without deleting anything")
+    parser.add_argument("--clones", action="store_true",
+                        help="with --prune: also remove clean, fully delivered worker clones of paid merged jobs")
     args = parser.parse_args(argv)
     if args.repo is not None and not args.resume:
         parser.error("--repo needs --resume")
     if args.dry_run and not args.prune:
         parser.error("--dry-run needs --prune")
+    if args.clones and not args.prune:
+        parser.error("--clones needs --prune")
     if args.resume and args.judge_one is not None:
         parser.error("--resume cannot be combined with --judge-one")
     if args.prune and args.resume:
@@ -555,7 +559,7 @@ def main(argv=None, stdout=None, stderr=None):
         print_resume(root, args.repo, sys.stdout if stdout is None else stdout)
         return
     if args.prune:
-        if print_prune(root, args.dry_run, sys.stdout if stdout is None else stdout):
+        if print_prune(root, args.dry_run, sys.stdout if stdout is None else stdout, clones=args.clones):
             sys.exit(1)
         return
     stderr = sys.stderr if stderr is None else stderr

@@ -12,7 +12,7 @@ from lightjob.jobs import Lightjob
 from lightjob.server import main, prune_text
 from lightjob.store import LightjobError
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_lightjob import JobCase, ROOT
+from test_lightjob import JobCase, ROOT, git
 
 
 def populate(path, size):
@@ -163,6 +163,7 @@ class PruneTests(JobCase):
 
         for bad_argv in (
             ["--dry-run"],
+            ["--clones"],
             ["--prune", "--resume"],
             ["--prune", "--repo", str(self.repo)],
             ["--prune", "--judge-one", "1", "1"],
@@ -171,6 +172,90 @@ class PruneTests(JobCase):
                 with self.assertRaises(SystemExit) as caught:
                     main(bad_argv, stdout=io.StringIO(), stderr=io.StringIO())
                 self.assertEqual(caught.exception.code, 2)
+
+    def make_worker_clone(self, name):
+        worker = self.base / name
+        git(["clone", "--quiet", str(self.repo), str(worker)], self.base)
+        (worker / "src" / "app.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+        (worker / "src" / f"{name}.txt").write_text(f"{name}\n", encoding="utf-8")
+        git(["add", "-A"], worker)
+        git(["commit", "--quiet", "-m", f"work {name}"], worker)
+        return worker
+
+    def finish_job_with_clone(self, job_id, worker, merge=True):
+        self.app.gate(job_id, str(worker), full=True)
+        self.app.deliver(job_id, clone=str(worker), notes="# Notes\n\n## Deviations\nnone\n")
+        self.app.judge(job_id)
+        self.app.verdict(job_id, True, "ok", [])
+        self.app.pay(job_id)
+        if merge:
+            self.app.merge(job_id)
+
+    def test_prune_clones_removes_only_clean_merged_worker_clones(self):
+        for bad in (1, "yes", None):
+            with self.assertRaisesRegex(LightjobError, "clones must be true or false"):
+                self.app.prune(clones=bad)
+
+        clean_worker = self.make_worker_clone("w-clean")
+        self.finish_job_with_clone(self.job, clean_worker, merge=True)
+
+        dup_job = self.post_extra("dup clone ref")
+        self.app.close(dup_job, "closed")
+        self.app._record_clone(dup_job, clean_worker, git(["rev-parse", "HEAD"], clean_worker))
+
+        dirty_job = self.post_extra("dirty job")
+        dirty_worker = self.make_worker_clone("w-dirty")
+        self.finish_job_with_clone(dirty_job, dirty_worker, merge=False)
+        job_data = self.app.store.load_job(dirty_job)
+        job_data["merge_due"] = False
+        self.app.store.save_job(job_data)
+        (dirty_worker / "src" / "app.py").write_text("def answer():\n    return 99\n", encoding="utf-8")
+
+        ahead_job = self.post_extra("ahead job")
+        ahead_worker = self.make_worker_clone("w-ahead")
+        self.finish_job_with_clone(ahead_job, ahead_worker, merge=False)
+        job_data = self.app.store.load_job(ahead_job)
+        job_data["merge_due"] = False
+        self.app.store.save_job(job_data)
+        (ahead_worker / "src" / "app.py").write_text("def answer():\n    return 77\n", encoding="utf-8")
+        git(["add", "-A"], ahead_worker)
+        git(["commit", "--quiet", "-m", "undelivered"], ahead_worker)
+
+        unmerged_job = self.post_extra("unmerged job")
+        unmerged_worker = self.make_worker_clone("w-unmerged")
+        self.finish_job_with_clone(unmerged_job, unmerged_worker, merge=False)
+
+        repo_job = self.post_extra("repo self ref")
+        self.finish_job_with_clone(repo_job, self.make_worker_clone("w-temp"), merge=False)
+        job_data = self.app.store.load_job(repo_job)
+        job_data["merge_due"] = False
+        self.app.store.save_job(job_data)
+        self.app._record_clone(repo_job, self.repo, git(["rev-parse", "HEAD"], self.repo))
+
+        dup_paid = self.post_extra("dup paid ref")
+        self.finish_job_with_clone(dup_paid, self.make_worker_clone("w-temp2"), merge=False)
+        job_data = self.app.store.load_job(dup_paid)
+        job_data["merge_due"] = False
+        self.app.store.save_job(job_data)
+        self.app._record_clone(dup_paid, clean_worker, git(["rev-parse", "HEAD"], clean_worker))
+
+        without_clones = self.app.prune(dry_run=True, clones=False)
+        self.assertFalse(any(item["kind"] == "clone" for item in without_clones["pruned"]))
+
+        dry_out, dry_err = io.StringIO(), io.StringIO()
+        main(["--dir", str(self.app.store.root), "--prune", "--dry-run", "--clones"], stdout=dry_out, stderr=dry_err)
+        self.assertEqual(dry_err.getvalue(), "")
+        self.assertIn("would prune", dry_out.getvalue())
+        self.assertTrue(clean_worker.is_dir())
+
+        res = self.app.prune(dry_run=False, clones=True)
+        clone_items = [item for item in res["pruned"] if item["kind"] == "clone"]
+        self.assertEqual([item["path"] for item in clone_items], [str(clean_worker)])
+        self.assertFalse(clean_worker.exists())
+        self.assertTrue(dirty_worker.is_dir())
+        self.assertTrue(ahead_worker.is_dir())
+        self.assertTrue(unmerged_worker.is_dir())
+        self.assertTrue(self.repo.is_dir())
 
 
 if __name__ == "__main__":

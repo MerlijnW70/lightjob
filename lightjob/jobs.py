@@ -385,18 +385,30 @@ class Lightjob:
             return {"freed_bytes": 0, "cleanup": failure}
         return {"freed_bytes": size}
 
-    def prune(self, dry_run=False):
+    def prune(self, dry_run=False, clones=False):
         if not isinstance(dry_run, bool):
             raise LightjobError("dry_run must be true or false")
+        if not isinstance(clones, bool):
+            raise LightjobError("clones must be true or false")
         pruned = []
         errors = []
+        seen_clones = set()
         for job_id in self.store.job_ids():
             job = self.store.load_job(job_id)
-            if self.state(job) not in ("paid", "closed") or (job.get("closed") or {}).get("paused"):
+            state = self.state(job)
+            if state not in ("paid", "closed") or (job.get("closed") or {}).get("paused"):
                 continue
             job_dir = self.store.job_dir(job_id)
-            for kind in ("work", "warm"):
-                target = job_dir / kind
+            targets = [("work", job_dir / "work"), ("warm", job_dir / "warm")]
+            if clones and state == "paid" and not job.get("merge_due", False):
+                info = self.resume_clone(job, "paid")
+                if (info is not None and info["exists"] and info["dirty"] is False
+                        and info["undelivered"] == 0 and not same_path(info["path"], job["repo"])):
+                    key = os.path.normcase(str(Path(info["path"]).resolve()))
+                    if key not in seen_clones:
+                        seen_clones.add(key)
+                        targets.append(("clone", Path(info["path"])))
+            for kind, target in targets:
                 if not target.is_dir():
                     continue
                 size = sum(f.stat().st_size for f in target.rglob("*") if f.is_file() and not f.is_symlink())
