@@ -332,7 +332,10 @@ class ListTests(ResumeCase):
         elsewhere.mkdir()
         self.other("2", elsewhere)
         mine = str(self.repo.resolve())
-        forms = [mine, mine.replace("\\", "/"), os.path.relpath(mine, os.getcwd()), mine + os.sep]
+        forms = [mine, mine.replace("\\", "/"), str(self.repo.parent / ".." / self.repo.parent.name / self.repo.name),
+                 mine + os.sep]
+        if os.path.splitdrive(mine)[0].lower() == os.path.splitdrive(os.getcwd())[0].lower():
+            forms.append(os.path.relpath(mine, os.getcwd()))
         if os.name == "nt":
             forms += [mine.swapcase(), mine.replace("\\", "/").lower()]
         for form in forms:

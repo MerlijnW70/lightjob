@@ -116,6 +116,7 @@ class Lightjob:
     def __init__(self, root):
         self.store = Store(root)
         self.popen = subprocess.Popen
+        self.clock = lambda: datetime.now(timezone.utc)
         self.children = {}
         self.stale_seconds = STALE_SECONDS
 
@@ -215,7 +216,7 @@ class Lightjob:
         text = _text(text, "text")
         if len(text) > NOTE_MAX:
             raise LightjobError(f"text must be at most {NOTE_MAX} characters")
-        name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f") + "-" + secrets.token_hex(4)
+        name = self.clock().strftime("%Y%m%dT%H%M%S%f") + "-" + secrets.token_hex(4)
         record = {"id": name, "text": text, "written": now(), "stamp": self.stamp(job)}
         path = self.store.job_dir(job["id"]) / "notes" / f"{name}.json"
         write_json(path, record)

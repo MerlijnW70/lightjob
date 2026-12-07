@@ -124,21 +124,10 @@ class WriteTests(NoteCase):
         self.assertFalse(self.folder().exists())
 
     def test_two_notes_in_one_microsecond_both_stay(self):
-        real = datetime
-        fixed = real(2026, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc)
-
-        class Frozen(real):
-            @classmethod
-            def now(cls, tz=None):
-                return fixed
-
-        import lightjob.jobs as jobs
-        jobs.datetime = Frozen
-        try:
-            a = self.app.note(self.job, "a")
-            b = self.app.note(self.job, "b")
-        finally:
-            jobs.datetime = real
+        fixed = datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc)
+        self.app.clock = lambda: fixed
+        a = self.app.note(self.job, "a")
+        b = self.app.note(self.job, "b")
         self.assertTrue(a["id"].startswith("20260102T030405678901-"))
         self.assertTrue(b["id"].startswith("20260102T030405678901-"))
         self.assertNotEqual(a["id"], b["id"])

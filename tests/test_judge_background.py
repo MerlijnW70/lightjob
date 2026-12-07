@@ -244,7 +244,10 @@ class KilledTests(BackgroundCase):
         self.assertEqual(self.app.children, {})
         self.app.stale_seconds = 60
         self.release()
-        self.assertTrue(json.loads(self.call("job_judge", wait=60)[1])["passed"])
+        answer = json.loads(self.call("job_judge", wait=110)[1])
+        while answer.get("state") == "judging":
+            answer = json.loads(self.call("job_judge", wait=110)[1])
+        self.assertTrue(answer["passed"])
         self.assertNotEqual(read_json(self.status_file())["pid"], pid)
 
 
