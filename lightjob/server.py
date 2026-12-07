@@ -206,6 +206,20 @@ TOOLS = [
         },
     },
     {
+        "name": "job_resume",
+        "description": "The next action from stored state: with job, its state, open questions and items and who "
+                       "calls which tool next; without job, every unfinished job with its next action, optionally "
+                       "only those of one repo. Changes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job": JOB,
+                "repo": {"type": "string", "description": "Only jobs of this repository directory."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "job_status",
         "description": "Without job: all jobs with state, rounds and bounty. With job: its full history.",
         "inputSchema": {"type": "object", "properties": {"job": JOB}, "additionalProperties": False},
@@ -316,6 +330,8 @@ def call_tool(app, name, args):
         return brief_answer(app.brief(args.get("job")))
     if name == "job_inspect":
         return app.inspect(args.get("job"), args.get("item"), args.get("diff"), args.get("file"))
+    if name == "job_resume":
+        return app.resume(args.get("job"), args.get("repo"))
     return app.status(args.get("job"))
 
 
@@ -323,7 +339,7 @@ def tool_result(app, params):
     name = params.get("name")
     args = params.get("arguments") or {}
     if name not in TOOL_NAMES:
-        return error_content(f"unknown tool {name!r}; tools/list gives the fourteen job_ tools")
+        return error_content(f"unknown tool {name!r}; tools/list gives the fifteen job_ tools")
     if not isinstance(args, dict):
         return error_content("arguments must be an object")
     allowed = set(TOOL_NAMES[name]["inputSchema"]["properties"])

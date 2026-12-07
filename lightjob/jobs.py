@@ -43,11 +43,25 @@ READ_PAUSE = 0.05
 POLL_SECONDS = 0.1
 WAIT_MAX = 110
 LOG_TAIL = 20
+TITLE_CUT = 200
+QUESTION_CUT = 200
+REASON_CUT = 300
+ITEM_CUT = 160
+ITEM_LIMIT = 20
+REF_LIMIT = 10
 PACKAGE_PARENT = Path(__file__).resolve().parent.parent
 
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def cut(text, limit):
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def same_path(a, b):
+    return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
 
 
 def _number(value, name):
@@ -678,6 +692,7 @@ class Lightjob:
         ledger["payments"].append(payment)
         self.store.save_ledger(ledger)
         job["payment"] = payment
+        job["merge_due"] = not any(m["merged"] for m in job.get("merges", []))
         self.store.save_job(job)
         return {**payment, **self._free_warm(job["id"])}
 
@@ -717,6 +732,8 @@ class Lightjob:
         record = {"attempt": len(merges) + 1, "delivery": n, "delivery_sha256": delivery["sha256"],
                   "spec_version": number, **result, "attempted": now()}
         job["merges"] = [*merges, record]
+        if record["merged"]:
+            job["merge_due"] = False
         self.store.save_job(job)
         return {"job": job["id"], **record}
 
@@ -899,6 +916,97 @@ class Lightjob:
                 "merges": job.get("merges", []),
                 "last_fail_reason": fails[-1]["reason"] if fails else None,
                 "closed_reason": None if closed is None else closed["reason"]}
+
+    def resume(self, job_id=None, repo=None):
+        if job_id is not None and repo is not None:
+            raise LightjobError("give job or repo, not both")
+        if job_id is None:
+            jobs = []
+            for i in self.store.job_ids():
+                job = self.store.load_job(i)
+                if repo is not None and not same_path(job["repo"], repo):
+                    continue
+                state = self.state(job)
+                if state == "closed" or (state == "paid" and not job.get("merge_due", False)):
+                    continue
+                jobs.append({"id": job["id"], "title": cut(job["title"], TITLE_CUT), "state": state,
+                             "repo": job["repo"], "next": self.next_action(job, state)})
+            return {"jobs": jobs}
+        job = self.store.load_job(str(job_id))
+        state = self.state(job)
+        versions = self.versions(job)
+        fails = [v for v in job["verdicts"] if not v["pass"]]
+        closed = job.get("closed")
+        items, more = self.resume_items(job, state)
+        answer = {
+            "job": job["id"], "title": cut(job["title"], TITLE_CUT), "state": state, "repo": job["repo"],
+            "spec": {"rel": versions[-1]["rel"], "version": len(versions), "commit": versions[-1]["commit"]},
+            "state_dir": str(self.store.root), "rounds": len(job["deliveries"]),
+            "next": self.next_action(job, state),
+            "open_questions": [{"id": q["id"], "text": cut(q["text"], QUESTION_CUT)}
+                               for q in job.get("questions", []) if q["answer"] is None],
+            "open_items": items,
+            "last_fail_reason": cut(fails[-1]["reason"], REASON_CUT) if fails else None,
+            "closed_reason": None if closed is None else cut(closed["reason"], REASON_CUT),
+            "judging": self.resume_judging(job),
+        }
+        if more:
+            answer["more_items"] = more
+        return answer
+
+    def resume_judging(self, job):
+        if not job["deliveries"]:
+            return None
+        n = job["deliveries"][-1]["n"]
+        outcome, status = self._judging(job, n)
+        if outcome == "running":
+            return {"delivery": n, "seconds": round(time.time() - status["started"], 1)}
+        if outcome == "failed":
+            return {"delivery": n, "failed": True}
+        return None
+
+    def resume_items(self, job, state):
+        if state != "judged":
+            return [], 0
+        report = read_json(self.store.report_path(job["id"], job["deliveries"][-1]["n"]))
+        items = [{"id": i["id"], "kind": i["kind"], "refs": i.get("refs", [])[:REF_LIMIT],
+                  "text": cut(i["text"], ITEM_CUT)} for i in report["open_items"][:ITEM_LIMIT]]
+        return items, max(0, len(report["open_items"]) - ITEM_LIMIT)
+
+    def next_action(self, job, state):
+        def step(tool, who, why):
+            return {"tool": tool, "who": who, "why": why}
+
+        deliveries = job["deliveries"]
+        n = deliveries[-1]["n"] if deliveries else None
+        if state == "closed":
+            return step(None, None, f"the job is closed: {cut(job['closed']['reason'], REASON_CUT)}")
+        if state == "paid" and job.get("merge_due", False):
+            return step("job_merge", "poster", f"the job is paid and delivery {n} is not merged yet")
+        if state == "paid":
+            return step(None, None, f"the job is paid for delivery {n}")
+        open_ids = self.open_questions(job)
+        if open_ids:
+            return step("job_answer", "poster", f"questions {', '.join(open_ids)} wait for an answer")
+        outcome = None if n is None else self._judging(job, n)
+        if outcome is not None and outcome[0] == "running":
+            seconds = round(time.time() - outcome[1]["started"], 1)
+            return step("job_judge", "poster", f"delivery {n} is being judged, for {seconds} s")
+        if outcome is not None and outcome[0] == "failed":
+            return step("job_judge", "poster",
+                        f"the judging of delivery {n} failed and is reported; a new judging starts")
+        if state == "open":
+            return step("job_brief", "worker",
+                        "read the brief, work in a clone, run job_gate, then job_deliver")
+        if state == "delivered":
+            return step("job_judge", "poster", f"delivery {n} has no report yet; judge it")
+        if state == "judged":
+            count = len(read_json(self.store.report_path(job["id"], n))["open_items"])
+            return step("job_verdict", "poster",
+                        f"delivery {n} is judged; {count} open items need an answer, then record the verdict")
+        if state == "failed":
+            return step("job_deliver", "worker", f"round {len(deliveries) + 1} answers the last fail reason")
+        return step("job_pay", "poster", f"delivery {n} passed; pay it")
 
     def summary(self, job):
         return {"id": job["id"], "title": job["title"], "state": self.state(job),
