@@ -7,7 +7,7 @@ import traceback
 from pathlib import Path
 
 from . import __version__
-from .jobs import JudgingExists, Lightjob
+from .jobs import JudgingExists, Lightjob, cut
 from .store import LightjobError
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -364,6 +364,53 @@ def call_tool(app, name, args):
     return app.status(args.get("job"))
 
 
+CLEAR_TOOLS = ("job_post", "job_close", "job_pay", "job_merge")
+RESUME_LINES = 15
+
+
+def clear_hint(app, name, job_id):
+    if name == "job_pay" and app.store.load_job(str(job_id)).get("merge_due"):
+        return f"Safe to clear after job_merge {job_id}; resume with job_resume {job_id}."
+    return f"Safe to clear: this job's state is saved. After /clear, resume with job_resume {job_id}."
+
+
+def resume_text(app, repo):
+    found = app.resume(repo=repo)
+    jobs = found["jobs"]
+    drafts = found["drafts"]
+    if not jobs and not drafts:
+        return ""
+    lines = []
+    for row in jobs:
+        following = row["next"]
+        tool = following["tool"] or "nothing"
+        who = following["who"] or "-"
+        line = (f"job {row['id']} [{row['state']}] {cut(row['title'], 60)} -> {tool} ({who}): "
+                f"{cut(following['why'], 100)}")
+        lines.append(line + (" CLONE MISSING" if row.get("clone_missing") is True else ""))
+    for draft in drafts:
+        line = (f"draft {draft['rel']} in {draft['repo']} (linted {draft['linted']}, "
+                f"{draft['warnings']} warnings, not posted)")
+        lines.append(line + (" MISSING" if draft.get("missing") is True else ""))
+    head = (f"lightjob: {len(jobs)} unfinished jobs, {len(drafts)} drafts (state {app.store.root}). "
+            "Resume one with job_resume <id>.")
+    shown = lines[:RESUME_LINES]
+    if len(lines) > RESUME_LINES:
+        shown.append(f"... and {len(lines) - RESUME_LINES} more: call job_resume")
+    return "\n".join([head] + shown) + "\n"
+
+
+def print_resume(root, repo, stdout):
+    try:
+        text = resume_text(Lightjob(root), repo)
+        encoding = getattr(stdout, "encoding", None) or "utf-8"
+        text = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        stdout.write(text)
+        stdout.flush()
+    except Exception:
+        return
+
+
 def tool_result(app, params):
     name = params.get("name")
     args = params.get("arguments") or {}
@@ -387,6 +434,8 @@ def tool_result(app, params):
     content = [{"type": "text", "text": dumps(value)}]
     if name == "job_judge":
         content += evidence_images(value)
+    if name in CLEAR_TOOLS and (name != "job_merge" or value.get("merged") is True):
+        content.append({"type": "text", "text": clear_hint(app, name, value.get("job", value.get("id")))})
     return {"content": content, "isError": False}
 
 
@@ -447,16 +496,27 @@ def state_dir(explicit, environ):
     return (Path.home() / ".lightjob").absolute(), "home"
 
 
-def main(argv=None):
+def main(argv=None, stdout=None, stderr=None):
     parser = argparse.ArgumentParser(prog="lightjob", description="A minimal MCP server for small build jobs.")
     parser.add_argument("--dir", default=None,
                         help="state directory (default: $LIGHTJOB_DIR when set and not empty, else .lightjob in the home directory)")
     parser.add_argument("--judge-one", nargs=2, metavar=("JOB", "N"),
                         help="judge delivery N of JOB, write its report and exit; speaks no MCP")
+    parser.add_argument("--resume", action="store_true",
+                        help="print the unfinished jobs and drafts and exit; speaks no MCP")
+    parser.add_argument("--repo", default=None, help="with --resume: only the jobs and drafts of this repository")
     args = parser.parse_args(argv)
+    if args.repo is not None and not args.resume:
+        parser.error("--repo needs --resume")
+    if args.resume and args.judge_one is not None:
+        parser.error("--resume cannot be combined with --judge-one")
     root, source = state_dir(args.dir, os.environ)
-    sys.stderr.write(f"lightjob: state directory {root} (from {source})\n")
-    sys.stderr.flush()
+    if args.resume:
+        print_resume(root, args.repo, sys.stdout if stdout is None else stdout)
+        return
+    stderr = sys.stderr if stderr is None else stderr
+    stderr.write(f"lightjob: state directory {root} (from {source})\n")
+    stderr.flush()
     if args.judge_one is not None:
         job_id, n = args.judge_one
         sys.exit(Lightjob(root).run_judging(job_id, int(n)))

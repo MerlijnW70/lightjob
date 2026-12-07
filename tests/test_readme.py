@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 README = ROOT / "README.md"
 MAX_LINES = 150
 SECTIONS = ["lightjob", "The loop", "Installing and connecting", "Tools", "Spec format", "Gate options",
-            "Running the tests"]
+            "Resuming after a clear", "Running the tests"]
 
 
 def table_names(text, header):

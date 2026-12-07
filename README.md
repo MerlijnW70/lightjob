@@ -118,6 +118,14 @@ A line of the `lightjob-gate` block that does not start with one of these option
 | `repeat` | Run the last command this many times, from 2 to 50. |
 | `load` | Busy processes, from 0 to 256 or `auto`, kept running while the repeats run. |
 
+## Resuming after a clear
+
+`job_resume` lists the unfinished jobs and drafts, or one job's next step; `job_note` keeps what you learned. Both survive a `/clear`, because they live in the state directory. `python -m lightjob --resume` prints the same list as text without speaking MCP (`--repo <path>` limits it to one repository). A Claude Code `SessionStart` hook with matcher `clear` can run it:
+
+```
+{"hooks": {"SessionStart": [{"matcher": "clear", "hooks": [{"type": "command", "command": "python -m lightjob --resume"}]}]}}
+```
+
 ## Running the tests
 
 ```
