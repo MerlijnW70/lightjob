@@ -993,10 +993,11 @@ class Lightjob:
     def _preflight(job, gate, clone, head):
         if head == job["commit"]:
             return None
-        names = judge.git(["diff", "--name-only", "--no-renames", "-z", job["commit"], "HEAD"], cwd=clone).stdout
+        names = judge.git(["--no-optional-locks", "diff", "--name-only", "--no-renames", "-z",
+                           job["commit"], "HEAD"], cwd=clone).stdout
         outside = judge.outside_scope([p for p in names.split("\0") if p], gate.scope)
         diff = judge.git(
-            ["diff", judge.DIFF_CONTEXT, "--no-color", "--no-ext-diff", "--no-renames",
+            ["--no-optional-locks", "diff", judge.DIFF_CONTEXT, "--no-color", "--no-ext-diff", "--no-renames",
              "--src-prefix=a/", "--dst-prefix=b/", job["commit"], "HEAD"],
             cwd=clone,
         ).stdout
