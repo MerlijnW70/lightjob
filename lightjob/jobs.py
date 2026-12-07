@@ -385,6 +385,36 @@ class Lightjob:
             return {"freed_bytes": 0, "cleanup": failure}
         return {"freed_bytes": size}
 
+    def prune(self, dry_run=False):
+        if not isinstance(dry_run, bool):
+            raise LightjobError("dry_run must be true or false")
+        pruned = []
+        errors = []
+        for job_id in self.store.job_ids():
+            job = self.store.load_job(job_id)
+            if self.state(job) not in ("paid", "closed") or (job.get("closed") or {}).get("paused"):
+                continue
+            job_dir = self.store.job_dir(job_id)
+            for kind in ("work", "warm"):
+                target = job_dir / kind
+                if not target.is_dir():
+                    continue
+                size = sum(f.stat().st_size for f in target.rglob("*") if f.is_file() and not f.is_symlink())
+                if not dry_run:
+                    failure = self.remove_tree(target)
+                    if failure:
+                        errors.append({"job": job_id, "path": str(target), "error": failure})
+                        continue
+                pruned.append({"job": job_id, "kind": kind, "path": str(target), "bytes": size})
+        return {
+            "dry_run": dry_run,
+            "jobs": len({item["job"] for item in pruned}),
+            "dirs": len(pruned),
+            "bytes": sum(item["bytes"] for item in pruned),
+            "pruned": pruned,
+            "errors": errors,
+        }
+
     def _open_job(self, job_id):
         job = self.store.load_job(str(job_id))
         if job.get("closed") is not None:

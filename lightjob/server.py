@@ -411,6 +411,31 @@ def print_resume(root, repo, stdout):
         return
 
 
+def prune_text(app, dry_run=False):
+    result = app.prune(dry_run=dry_run)
+    dirs = result["dirs"]
+    errors = result["errors"]
+    if dirs == 0 and not errors:
+        return f"lightjob: nothing to prune (state {app.store.root}).\n", False
+    verb = "would prune" if dry_run else "pruned"
+    lines = [
+        f"lightjob: {verb} {dirs} dir(s) across {result['jobs']} job(s), "
+        f"{result['bytes']} bytes (state {app.store.root})."
+    ]
+    for item in errors:
+        lines.append(f"error {item['job']} {item['path']}: {item['error']}")
+    return "\n".join(lines) + "\n", bool(errors)
+
+
+def print_prune(root, dry_run, stdout):
+    text, had_errors = prune_text(Lightjob(root), dry_run=dry_run)
+    encoding = getattr(stdout, "encoding", None) or "utf-8"
+    text = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+    stdout.write(text)
+    stdout.flush()
+    return had_errors
+
+
 def tool_result(app, params):
     name = params.get("name")
     args = params.get("arguments") or {}
@@ -505,14 +530,30 @@ def main(argv=None, stdout=None, stderr=None):
     parser.add_argument("--resume", action="store_true",
                         help="print the unfinished jobs and drafts and exit; speaks no MCP")
     parser.add_argument("--repo", default=None, help="with --resume: only the jobs and drafts of this repository")
+    parser.add_argument("--prune", action="store_true",
+                        help="remove finished judge work directories and exit; speaks no MCP")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="with --prune: report what would be removed without deleting anything")
     args = parser.parse_args(argv)
     if args.repo is not None and not args.resume:
         parser.error("--repo needs --resume")
+    if args.dry_run and not args.prune:
+        parser.error("--dry-run needs --prune")
     if args.resume and args.judge_one is not None:
         parser.error("--resume cannot be combined with --judge-one")
+    if args.prune and args.resume:
+        parser.error("--prune cannot be combined with --resume")
+    if args.prune and args.repo is not None:
+        parser.error("--prune cannot be combined with --repo")
+    if args.prune and args.judge_one is not None:
+        parser.error("--prune cannot be combined with --judge-one")
     root, source = state_dir(args.dir, os.environ)
     if args.resume:
         print_resume(root, args.repo, sys.stdout if stdout is None else stdout)
+        return
+    if args.prune:
+        if print_prune(root, args.dry_run, sys.stdout if stdout is None else stdout):
+            sys.exit(1)
         return
     stderr = sys.stderr if stderr is None else stderr
     stderr.write(f"lightjob: state directory {root} (from {source})\n")
