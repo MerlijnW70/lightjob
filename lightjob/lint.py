@@ -61,7 +61,7 @@ class Tree:
         self.cache = {}
         self.process = None
         listing = subprocess.run(["git", "ls-tree", "-r", "-z", "-l", commit], cwd=repo,
-                                 stdin=subprocess.DEVNULL, capture_output=True)
+                                 stdin=subprocess.DEVNULL, capture_output=True, **judge.no_window())
         if listing.returncode != 0:
             raise LightjobError(f"cannot list commit {commit}: {listing.stderr.decode(errors='replace').strip()}")
         for entry in listing.stdout.split(b"\0"):
@@ -75,7 +75,7 @@ class Tree:
     def fetch(self, paths):
         if self.process is None:
             self.process = subprocess.Popen(["git", "cat-file", "--batch"], cwd=self.repo, stdin=subprocess.PIPE,
-                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **judge.no_window())
         prefix = self.commit.encode("ascii") + b":"
         requests = b"".join(prefix + path.encode("utf-8", "surrogateescape") + b"\n" for path in paths)
         writer = threading.Thread(target=self._write, args=(requests,))

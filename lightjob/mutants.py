@@ -212,11 +212,7 @@ def run_harness(request, folder, name, cwd, env, timeout, log_path):
     request = {**request, "out": str(out)}
     request_path = folder / f"{name}.json"
     request_path.write_text(json.dumps(request), encoding="utf-8")
-    options = {}
-    if os.name == "nt":
-        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        options["start_new_session"] = True
+    options = judge.group_options()
     log_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     timed_out = False

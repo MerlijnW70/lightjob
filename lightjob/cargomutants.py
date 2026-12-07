@@ -36,7 +36,8 @@ def find_cargo(env):
 def cargo_version(cargo, clone, env):
     try:
         proc = subprocess.run([cargo, "mutants", "--version"], cwd=clone, env=env, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, errors="replace", timeout=VERSION_TIMEOUT)
+                              capture_output=True, text=True, errors="replace", timeout=VERSION_TIMEOUT,
+                              **judge.no_window())
     except subprocess.TimeoutExpired:
         return None
     words = proc.stdout.split()
@@ -46,11 +47,7 @@ def cargo_version(cargo, clone, env):
 
 
 def run_cargo(argv, clone, env, budget, log_path):
-    options = {}
-    if os.name == "nt":
-        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        options["start_new_session"] = True
+    options = judge.group_options()
     log_path.parent.mkdir(parents=True, exist_ok=True)
     stopped = False
     with open(log_path, "wb") as log:

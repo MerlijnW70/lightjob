@@ -71,10 +71,20 @@ def created_paths(patch):
     return [after[6:] for before, after in zip(lines, lines[1:]) if before == "--- /dev/null" and after.startswith("+++ b/")]
 
 
+def no_window():
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
+
+def group_options():
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+    return {"start_new_session": True}
+
+
 def undo_failed(args, cwd):
     if "am" in args:
         for undo in (["am", "--abort"], ["reset", "--quiet", "--hard"]):
-            subprocess.run(["git", *undo], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True)
+            subprocess.run(["git", *undo], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, **no_window())
         for arg in args:
             patch = Path(cwd) / arg
             if arg.endswith(".patch") and patch.is_file():
@@ -92,6 +102,7 @@ def git(args, cwd, check=True):
         capture_output=True,
         encoding="utf-8",
         errors="replace",
+        **no_window(),
     ), lambda: undo_failed(args, cwd))
     if check and proc.returncode != 0:
         raise LightjobError(f"git {' '.join(args)} failed in {cwd}: {proc.stderr.strip()}")
@@ -109,6 +120,7 @@ def git_probe(args, cwd):
             errors="replace",
             timeout=PROBE_SECONDS,
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            **no_window(),
         )
     except (subprocess.TimeoutExpired, OSError):
         return None
@@ -572,17 +584,14 @@ def kill_tree(proc):
             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            **no_window(),
         )
     else:
         os.killpg(proc.pid, signal.SIGKILL)
 
 
 def run_gate_command(command, cwd, timeout, log_path, env=None):
-    options = {"env": {**os.environ, **(env or {})}}
-    if os.name == "nt":
-        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        options["start_new_session"] = True
+    options = {"env": {**os.environ, **(env or {})}, **group_options()}
     log_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     timed_out = False
@@ -624,7 +633,7 @@ def repeat_check(command, cwd, timeout, n, load, log_root, env, started=None):
     try:
         for _ in range(load):
             started.append(subprocess.Popen([sys.executable, "-c", "while True: pass"], stdin=subprocess.DEVNULL,
-                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **no_window()))
         for index in range(n):
             left = deadline - time.monotonic()
             if left <= 0:

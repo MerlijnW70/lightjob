@@ -13,7 +13,7 @@ OWN_IDENTITY = ["-c", "user.useConfigOnly=true"]
 
 def run_git(args, cwd):
     return subprocess.run(["git", "--no-optional-locks", "-c", "core.quotePath=false", *args], cwd=cwd,
-                          stdin=subprocess.DEVNULL, capture_output=True)
+                          stdin=subprocess.DEVNULL, capture_output=True, **judge.no_window())
 
 
 def output(proc):

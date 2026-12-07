@@ -330,7 +330,7 @@ class Lightjob:
     @staticmethod
     def _committed_spec(repo, sha, rel):
         proc = subprocess.run(["git", "show", f"{sha}:{rel}"], cwd=repo,
-                                    stdin=subprocess.DEVNULL, capture_output=True)
+                                    stdin=subprocess.DEVNULL, capture_output=True, **judge.no_window())
         if proc.returncode != 0:
             raise LightjobError(f"cannot read {rel} at {sha}: {proc.stderr.decode(errors='replace').strip()}")
         return proc.stdout
