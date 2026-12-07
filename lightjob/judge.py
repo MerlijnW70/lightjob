@@ -47,6 +47,7 @@ STRING_LITERAL = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`
 JUDGE_IDENTITY = ["-c", "user.name=lightjob judge", "-c", "user.email=judge@lightjob.invalid"]
 ACCESS_ERRORS = ("permission denied", "unable to write new index file", "unable to write index file")
 GIT_ATTEMPTS = 3
+PROBE_SECONDS = 10
 GIT_PAUSE = 0.2
 
 
@@ -95,6 +96,23 @@ def git(args, cwd, check=True):
     if check and proc.returncode != 0:
         raise LightjobError(f"git {' '.join(args)} failed in {cwd}: {proc.stderr.strip()}")
     return proc
+
+
+def git_probe(args, cwd):
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", *args],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=PROBE_SECONDS,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
 
 
 def fenced_block(text, name):

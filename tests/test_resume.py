@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_merge
 from test_lightjob import GATE_ANSWER, JobCase, load_tests
 
-KEYS = ["closed_reason", "judging", "job", "last_fail_reason", "next", "open_items", "open_questions", "repo",
+KEYS = ["clone", "closed_reason", "judging", "job", "last_fail_reason", "next", "open_items", "open_questions", "repo",
         "notes", "notes_rule", "rounds", "spec", "state", "state_dir", "title"]
 NOTES = "# Notes\n\n## Deviations\n\n{}\n"
 BOUND = 10000

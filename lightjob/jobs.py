@@ -28,6 +28,8 @@ RULES = (
     "Each deviation names the requirement or edge case it touches (`R<n>` or `E<n>`), or `none`.",
     "Commit only source files.",
     "Never change the job's repository itself; work in a clone.",
+    "Keep your clone outside temporary folders, for example under your home folder; job_resume warns about a "
+    "clone in a temporary folder.",
     "Iterate with job_gate; run it with full=true once before delivering.",
     "Run the gate with job_gate; do not read full logs.",
 )
@@ -119,6 +121,7 @@ class Lightjob:
         self.clock = lambda: datetime.now(timezone.utc)
         self.children = {}
         self.stale_seconds = STALE_SECONDS
+        self.temp_root = tempfile.gettempdir()
 
 
     def post(self, spec, repo, commit, bounty, title):
@@ -425,7 +428,9 @@ class Lightjob:
             judge.git(["format-patch", "--quiet", f"{job['commit']}..HEAD", "-o", str(out / "patches")], cwd=path)
             write_atomic(out / "notes.md", notes.encode("utf-8"))
             write_atomic(out / "gate.log", self.gate_log(run))
-            return self._deliver_dir(job["id"], str(out), {"clone": str(path), "head": head})
+            delivered = self._deliver_dir(job["id"], str(out), {"clone": str(path), "head": head})
+        self._record_clone(job["id"], path, head)
+        return delivered
 
     @staticmethod
     def gate_log(run):
@@ -927,7 +932,9 @@ class Lightjob:
         commands = gate.fast if speed == "fast" else gate.commands
         if not full:
             with tempfile.TemporaryDirectory() as logs:
-                return {"gate": speed, "commands": self._run_gate(commands, clone, gate.timeout, Path(logs), env)[0]}
+                rows = self._run_gate(commands, clone, gate.timeout, Path(logs), env)[0]
+            self._record_clone(job["id"], clone, judge.git_probe(["rev-parse", "HEAD"], clone))
+            return {"gate": speed, "commands": rows}
         head = judge.git(["rev-parse", "HEAD"], cwd=clone).stdout.strip()
         started = now()
         folder = self._gate_folder(job["id"])
@@ -936,7 +943,12 @@ class Lightjob:
             "clone": str(clone), "head": head, "time": started,
             "commands": [{"command": r["command"], "exit_code": r["exit_code"], "seconds": r["seconds"],
                           "log": r["log"]} for r in results]})
+        self._record_clone(job["id"], clone, head)
         return {"gate": speed, "commands": rows}
+
+    def _record_clone(self, job_id, clone, head):
+        write_atomic(self.store.job_dir(job_id) / "clone.json",
+                     json.dumps({"path": str(clone), "head": head, "recorded": now()}).encode("utf-8"))
 
     @staticmethod
     def _run_gate(commands, clone, timeout, logs, env):
@@ -1024,9 +1036,13 @@ class Lightjob:
                 paused = state == "closed" and job["closed"].get("paused") is True
                 if (state == "closed" and not paused) or (state == "paid" and not job.get("merge_due", False)):
                     continue
-                jobs.append({"id": job["id"], "title": cut(job["title"], TITLE_CUT), "state": state,
-                             "repo": job["repo"], "next": self.next_action(job, state),
-                             "notes": len(self.notes(job))})
+                row = {"id": job["id"], "title": cut(job["title"], TITLE_CUT), "state": state,
+                       "repo": job["repo"], "next": self.next_action(job, state),
+                       "notes": len(self.notes(job))}
+                record = self.clone_record(job["id"])
+                if record is not None and not Path(record["path"]).exists():
+                    row["clone_missing"] = True
+                jobs.append(row)
             return {"jobs": jobs, "drafts": self.drafts(repo)}
         job = self.store.load_job(str(job_id))
         state = self.state(job)
@@ -1035,11 +1051,16 @@ class Lightjob:
         closed = job.get("closed")
         items, more = self.resume_items(job, state)
         notes, more_notes = self.resume_notes(job)
+        clone = self.resume_clone(job, state)
+        following = self.next_action(job, state)
+        if following["tool"] in ("job_brief", "job_deliver") and clone is not None and (clone["undelivered"] or 0) > 0:
+            following["why"] += (f"; the clone {clone['path']} holds {clone['undelivered']} undelivered commits: "
+                                 "run job_gate with full=true there, then job_deliver")
         answer = {
             "job": job["id"], "title": cut(job["title"], TITLE_CUT), "state": state, "repo": job["repo"],
             "spec": {"rel": versions[-1]["rel"], "version": len(versions), "commit": versions[-1]["commit"]},
             "state_dir": str(self.store.root), "rounds": len(job["deliveries"]),
-            "next": self.next_action(job, state),
+            "next": following, "clone": clone,
             "open_questions": [{"id": q["id"], "text": cut(q["text"], QUESTION_CUT)}
                                for q in job.get("questions", []) if q["answer"] is None],
             "open_items": items,
@@ -1072,6 +1093,51 @@ class Lightjob:
         items = [{"id": i["id"], "kind": i["kind"], "refs": i.get("refs", [])[:REF_LIMIT],
                   "text": cut(i["text"], ITEM_CUT)} for i in report["open_items"][:ITEM_LIMIT]]
         return items, max(0, len(report["open_items"]) - ITEM_LIMIT)
+
+    def clone_record(self, job_id):
+        try:
+            record = read_json(self.store.job_dir(job_id) / "clone.json")
+        except (OSError, ValueError):
+            return None
+        if not isinstance(record, dict) or not isinstance(record.get("path"), str):
+            return None
+        return record
+
+    def resume_clone(self, job, state):
+        record = self.clone_record(job["id"])
+        if record is None:
+            return None
+        path = record["path"]
+        exists = Path(path).is_dir() and (Path(path) / ".git").exists()
+        dirty = undelivered = None
+        if exists:
+            status = judge.git_probe(["status", "--porcelain", "--untracked-files=no"], path)
+            dirty = None if status is None else bool(status)
+            delivered = job["deliveries"][-1].get("head") if job["deliveries"] else None
+            count = judge.git_probe(["rev-list", "--count", f"{delivered or job['commit']}..HEAD"], path)
+            undelivered = int(count) if count is not None and count.isdigit() else None
+        warnings = []
+        if not exists:
+            warnings.append(f"clone missing: {path}")
+        if dirty:
+            warnings.append(f"uncommitted changes in {path}")
+        if undelivered and state in ("open", "failed"):
+            warnings.append(f"{undelivered} commits not delivered in {path}")
+        temporary = self.in_temp_root(path)
+        if temporary and state not in ("paid", "closed"):
+            warnings.append(f"clone in a temporary folder: {path}")
+        return {"path": path, "exists": exists, "dirty": dirty, "undelivered": undelivered,
+                "temporary": temporary, "warnings": warnings}
+
+    def in_temp_root(self, path):
+        def norm(value):
+            return os.path.normcase(str(Path(value).resolve()))
+
+        root = norm(self.temp_root)
+        try:
+            return os.path.commonpath([norm(path), root]) == root
+        except ValueError:
+            return False
 
     def next_action(self, job, state):
         def step(tool, who, why):
