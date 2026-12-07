@@ -32,6 +32,7 @@ BOOL_SWAPS = {ast.And: ("and", "or"), ast.Or: ("or", "and")}
 RANK = {"compare": 0, "boolop": 1, "not": 2, "bool": 3, "int": 4, "return": 5, "delete": 6}
 BLOCK_FIELDS = ("body", "orelse", "finalbody")
 PYTHON_NAMES = re.compile(r"(python[0-9.]*|py)(\.exe)?", re.IGNORECASE)
+PYTEST_NAMES = re.compile(r"pytest(\.exe)?", re.IGNORECASE)
 
 
 @dataclass
@@ -230,6 +231,21 @@ def basename_of(token):
     return token.replace("\\", "/").rsplit("/", 1)[-1]
 
 
+def test_command(commands):
+    for command in reversed(commands):
+        for words in reversed(split_parts(command)):
+            if not words:
+                continue
+            base = basename_of(words[0])
+            if len(words) >= 3 and PYTHON_NAMES.fullmatch(base) and words[1:3] == ["-m", "unittest"]:
+                return "unittest", words[0], words[3:]
+            if len(words) >= 3 and PYTHON_NAMES.fullmatch(base) and words[1:3] == ["-m", "pytest"]:
+                return "pytest", words[0], words[3:]
+            if PYTEST_NAMES.fullmatch(base):
+                return "pytest", words[0], words[1:]
+    return None
+
+
 def unittest_command(commands):
     for command in reversed(commands):
         for words in reversed(split_parts(command)):
@@ -243,17 +259,38 @@ def unittest_args(commands):
     return None if found is None else found[1]
 
 
+def sibling_python(candidate):
+    parent = candidate.parent
+    for name in ("python.exe", "python", "python3"):
+        sibling = parent / name
+        if sibling.is_file():
+            return str(sibling.resolve())
+    return None
+
+
 def resolve_python(exe, clone, env):
+    is_pytest = PYTEST_NAMES.fullmatch(basename_of(exe)) is not None
     if "/" in exe or "\\" in exe:
         candidate = Path(exe)
         if not candidate.is_absolute():
             candidate = Path(clone) / candidate
+        if is_pytest:
+            found = sibling_python(candidate)
+            if found:
+                return found
+            return sys.executable
         if candidate.is_file():
             return str(candidate.resolve())
         if os.name == "nt" and not candidate.suffix:
             with_exe = candidate.with_suffix(".exe")
             if with_exe.is_file():
                 return str(with_exe.resolve())
+    elif is_pytest and "PATH" in env:
+        found = shutil.which(exe, path=env["PATH"])
+        if found:
+            sibling = sibling_python(Path(found))
+            if sibling:
+                return sibling
     elif "PATH" in env:
         found = shutil.which(exe, path=env["PATH"])
         if found:
@@ -304,11 +341,11 @@ def merge_coverage(outcomes, ids):
                      for path, lines in hits.items()}}
 
 
-def parallel_cover(argv, targets, tracer, folder, clone, run_env, limit, log_root, python=None):
+def parallel_cover(argv, targets, tracer, folder, clone, run_env, limit, log_root, python=None, runner="unittest"):
     start = time.monotonic()
     logs = Path(log_root) / "mutants"
-    listed = run_harness({"mode": "list", "argv": argv}, folder, "list", clone, run_env, limit, logs / "list.log",
-                         python=python)
+    listed = run_harness({"mode": "list", "argv": argv, "runner": runner}, folder, "list", clone, run_env, limit,
+                         logs / "list.log", python=python)
     if listed["outcome"] is None:
         return {**listed, "seconds": round(time.monotonic() - start, 3), "groups": 0}
     ids = listed["outcome"]["tests"]
@@ -316,7 +353,7 @@ def parallel_cover(argv, targets, tracer, folder, clone, run_env, limit, log_roo
     left = limit - (time.monotonic() - start)
 
     def one(index):
-        return run_harness({"mode": "cover", "argv": argv, "targets": targets, "tracer": tracer,
+        return run_harness({"mode": "cover", "argv": argv, "targets": targets, "tracer": tracer, "runner": runner,
                             "tests": groups[index]}, folder, f"cover-{index + 1}", clone, run_env, left,
                            logs / f"cover-{index + 1}.log", python=python)
 
@@ -378,16 +415,17 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
     items = []
     if not mutants:
         return finish()
-    found = unittest_command(gate.commands)
+    found = test_command(gate.commands)
     if found is None:
-        return finish("the gate has no python -m unittest command")
-    exe, argv = found
+        return finish("the gate has no python -m unittest or pytest command")
+    runner, exe, argv = found
     python_exe = resolve_python(exe, clone, env)
     run_env = {**os.environ, **env, "PYTHONDONTWRITEBYTECODE": "1"}
     folder = Path(work) / "mutants"
     targets = sorted({norm(Path(clone) / path) for path in lines if (Path(clone) / path).is_file()})
     cover_limit = min(gate.timeout, deadline - time.monotonic())
-    cover = parallel_cover(argv, targets, tracer, folder, clone, run_env, cover_limit, log_root, python=python_exe)
+    cover = parallel_cover(argv, targets, tracer, folder, clone, run_env, cover_limit, log_root, python=python_exe,
+                           runner=runner)
     if cover["timed_out"] and cover_limit < gate.timeout:
         record["mutants"] = [{**describe(m), "verdict": "not_run", "reason": "budget"} for m in mutants]
         record["not_run"] = len(mutants)
@@ -429,7 +467,8 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
         source.write_text(mutant.source, encoding="utf-8", newline="")
         limit = time_limit(tests, coverage)
         ran = run_harness({"mode": "run", "argv": argv, "tests": tests, "target": norm(Path(clone) / mutant.file),
-                           "source": str(source), "limits": test_limits(tests, coverage)}, folder, f"mutant-{index + 1}", clone, run_env, min(limit, room),
+                           "source": str(source), "limits": test_limits(tests, coverage), "runner": runner}, folder,
+                          f"mutant-{index + 1}", clone, run_env, min(limit, room),
                           Path(log_root) / "mutants" / f"{index + 1}.log", python=python_exe)
         entry = {**describe(mutant), "tests": len(tests), "limit": round(limit, 3), "seconds": ran["seconds"],
                  "cached": False}

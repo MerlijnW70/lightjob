@@ -234,12 +234,121 @@ def run(request):
     return {"ran": result.testsRun, "failures": failures, "missing": missing, "killed": killed}
 
 
+def pytest_listing(request):
+    import pytest
+
+    found = []
+
+    class Collector:
+        def pytest_collection_modifyitems(self, items):
+            found.extend(item.nodeid for item in items)
+
+    pytest.main(["--collect-only", "-q", "-p", "no:cacheprovider", *request["argv"]], plugins=[Collector()])
+    return {"tests": found}
+
+
+def pytest_cover(request):
+    import pytest
+
+    tracer = pick_tracer(request.get("tracer", "auto"))
+    recorder = Recorder(request["targets"])
+    if tracer == "monitoring":
+        start_monitoring(recorder)
+    else:
+        start_settrace(recorder)
+
+    collected = []
+    times = {}
+    failed = []
+
+    class CoverPlugin:
+        def pytest_collection_modifyitems(self, items):
+            collected.extend(item.nodeid for item in items)
+
+        def pytest_runtest_setup(self, item):
+            recorder.switch(item.nodeid)
+
+        def pytest_runtest_teardown(self, item):
+            recorder.switch(IMPORT)
+
+        def pytest_runtest_logreport(self, report):
+            if report.when == "call":
+                times[report.nodeid] = times.get(report.nodeid, 0.0) + report.duration
+            if report.failed and report.nodeid not in failed:
+                failed.append(report.nodeid)
+
+    args = request["tests"] if "tests" in request else request["argv"]
+    code = int(pytest.main(["-q", "--no-header", "-p", "no:cacheprovider", *args], plugins=[CoverPlugin()]))
+    sys.settrace(None)
+    threading.settrace(None)
+    if code not in (0, 5) and not failed:
+        failed.append("loading the tests failed")
+    hits = {path: {str(line): sorted(ids) for line, ids in sorted(lines.items())}
+            for path, lines in recorder.hits.items()}
+    return {
+        "tracer": tracer,
+        "tests": [{"id": nodeid, "seconds": round(times.get(nodeid, 0.0), 6)} for nodeid in collected],
+        "failed": failed,
+        "hits": hits,
+    }
+
+
+def pytest_run(request):
+    with open(request["source"], "r", encoding="utf-8", newline="") as handle:
+        source = handle.read()
+    sys.meta_path.insert(0, MutantFinder(request["target"], source))
+    import pytest
+
+    limits = request.get("limits", {})
+    out = request["out"]
+    lock = threading.Lock()
+    state = {"current": None, "started": 0.0, "ran": 0}
+    failures = []
+
+    def watch():
+        while True:
+            time.sleep(0.05)
+            with lock:
+                current = state["current"]
+                over = current is not None and time.perf_counter() - state["started"] > limits.get(current, 1e9)
+                ran = state["ran"]
+            if over:
+                with open(out, "w", encoding="utf-8") as handle:
+                    json.dump({"ran": ran, "failures": [], "missing": [], "killed": True, "timeout": current}, handle)
+                os._exit(3)
+
+    class RunPlugin:
+        def pytest_runtest_setup(self, item):
+            with lock:
+                state["current"] = item.nodeid
+                state["started"] = time.perf_counter()
+
+        def pytest_runtest_teardown(self, item):
+            with lock:
+                state["current"] = None
+                state["ran"] += 1
+
+        def pytest_runtest_logreport(self, report):
+            if report.failed and report.nodeid not in failures:
+                failures.append(report.nodeid)
+
+    threading.Thread(target=watch, daemon=True).start()
+    code = int(pytest.main(["-x", "-q", "--no-header", "-p", "no:cacheprovider", *request["tests"]],
+                           plugins=[RunPlugin()]))
+    killed = bool(failures) or code != 0
+    return {"ran": state["ran"], "failures": failures, "missing": [], "killed": killed}
+
+
 def main(argv):
     sys.path[0] = os.getcwd()
     sys.dont_write_bytecode = True
     with open(argv[1], "r", encoding="utf-8") as handle:
         request = json.load(handle)
-    outcome = {"cover": cover, "list": listing}.get(request["mode"], run)(request)
+    if request.get("runner") == "pytest":
+        handlers = {"cover": pytest_cover, "list": pytest_listing, "run": pytest_run}
+    else:
+        handlers = {"cover": cover, "list": listing, "run": run}
+    outcome = handlers.get(request["mode"], handlers["run"])(request)
     with open(request["out"], "w", encoding="utf-8") as handle:
         json.dump(outcome, handle)
     if request["mode"] != "run":
