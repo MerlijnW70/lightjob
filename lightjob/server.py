@@ -58,7 +58,9 @@ TOOLS = [
                            "clone": {"type": "string", "description": "Your clone, its work committed and "
                                      "job_gate with full=true run at its HEAD; give notes with it."},
                            "notes": {"type": "string", "description": "With clone: the text of notes.md, with a "
-                                     "## Deviations section."}},
+                                     "## Deviations section."},
+                           "evidence": {"type": "string", "description": "With clone: optional directory whose "
+                                        "contents are packed under evidence/."}},
             "required": ["job"],
             "additionalProperties": False,
         },
@@ -333,7 +335,8 @@ def call_tool(app, name, args):
     if name == "job_lint":
         return app.lint(args.get("spec"), args.get("repo"), args.get("commit"))
     if name == "job_deliver":
-        return app.deliver(args.get("job"), args.get("dir"), args.get("clone"), args.get("notes"))
+        return app.deliver(args.get("job"), args.get("dir"), args.get("clone"), args.get("notes"),
+                           args.get("evidence"))
     if name == "job_judge":
         return judge_answer(judge_tool(app, args.get("job"), args.get("wait", WAIT_DEFAULT)))
     if name == "job_verdict":

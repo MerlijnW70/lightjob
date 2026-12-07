@@ -421,18 +421,20 @@ class Lightjob:
             raise LightjobError(f"job {job['id']} is closed: {job['closed']['reason']}")
         return job
 
-    def deliver(self, job_id, directory=None, clone=None, notes=None):
+    def deliver(self, job_id, directory=None, clone=None, notes=None, evidence=None):
         if directory is not None and clone is not None:
             raise LightjobError("give dir or clone with notes, not both")
         if clone is not None:
-            return self.deliver_clone(job_id, clone, notes)
+            return self.deliver_clone(job_id, clone, notes, evidence=evidence)
         if notes is not None:
             raise LightjobError("notes goes with clone; a dir delivery holds its own notes.md")
+        if evidence is not None:
+            raise LightjobError("evidence goes with clone; a dir delivery holds its own evidence/")
         if directory is None:
             raise LightjobError("give dir (the delivery directory) or clone (your git clone) with notes")
         return self._deliver_dir(job_id, directory, {})
 
-    def deliver_clone(self, job_id, clone, notes):
+    def deliver_clone(self, job_id, clone, notes, evidence=None):
         job = self._unpaid_job(job_id)
         path = self._clone(job, clone, "clone")
         head = judge.git(["rev-parse", "HEAD"], cwd=path).stdout.strip()
@@ -449,6 +451,11 @@ class Lightjob:
                                 "and a ## Deviations section")
         if not DEVIATIONS.search(notes):
             raise LightjobError("notes has no ## Deviations heading; add one, with none under it if there are none")
+        evidence_path = None
+        if evidence is not None:
+            evidence_path = Path(_text(evidence, "evidence")).resolve()
+            if not evidence_path.is_dir():
+                raise LightjobError(f"evidence {evidence_path} is not a directory")
         run = self.gate_run(job["id"], path, head)
         if run is None:
             raise LightjobError(f"no job_gate with full=true ran on clone {path} at its HEAD {head}; "
@@ -458,6 +465,8 @@ class Lightjob:
             judge.git(["format-patch", "--quiet", f"{job['commit']}..HEAD", "-o", str(out / "patches")], cwd=path)
             write_atomic(out / "notes.md", notes.encode("utf-8"))
             write_atomic(out / "gate.log", self.gate_log(run))
+            if evidence_path is not None:
+                shutil.copytree(evidence_path, out / "evidence")
             delivered = self._deliver_dir(job["id"], str(out), {"clone": str(path), "head": head})
         self._record_clone(job["id"], path, head)
         return delivered

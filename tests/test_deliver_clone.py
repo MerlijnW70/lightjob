@@ -78,7 +78,7 @@ class ArgumentTests(CloneCase):
     def test_tool_takes_clone_and_notes(self):
         schema = TOOL_NAMES["job_deliver"]["inputSchema"]
         self.assertEqual(schema["required"], ["job"])
-        self.assertEqual(sorted(schema["properties"]), ["clone", "dir", "job", "notes"])
+        self.assertEqual(sorted(schema["properties"]), ["clone", "dir", "evidence", "job", "notes"])
         self.work()
         self.full_gate()
         result = tool_result(self.app, {"name": "job_deliver", "arguments": {

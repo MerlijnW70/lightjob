@@ -356,6 +356,8 @@ def parse_evidence(text):
     for line in lines:
         path, sep, what = line.partition(EVIDENCE_SPLIT)
         path, what = path.strip(), what.strip()
+        if path.startswith(("evidence/", "evidence\\")):
+            path = path[len(EVIDENCE_DIR):]
         if not sep or not path or not what:
             raise LightjobError(f"the ```lightjob-evidence line {line!r} is malformed; write <path>: <what it "
                                 "must show>")
