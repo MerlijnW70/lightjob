@@ -116,6 +116,29 @@ class CommandSplitAndVenvTests(unittest.TestCase):
             five = mutants.make_mutants(tmp, lines, 5)
             self.assertEqual([m.file for m in five], ["src/a.py", "src/b.py", "src/c.py", "src/a.py", "src/b.py"])
 
+    def test_imports_and_dunder_all_are_not_deleted(self):
+        init_src = "import os\nfrom pathlib import Path\n__all__ = ['Path']\n"
+        self.assertEqual(mutants.file_mutants("pkg/__init__.py", init_src.encode("utf-8"), {1, 2, 3}), [])
+
+        mod_src = "\n".join([
+            "import os",
+            "from pathlib import Path",
+            "__all__ = ['f']",
+            "FLAG = True",
+            "a = b = 1",
+            "def f(x):",
+            "    if x < 5:",
+            "        return x",
+            "    return 0",
+            "",
+        ])
+        found = mutants.file_mutants("pkg/mod.py", mod_src.encode("utf-8"), set(range(1, 10)))
+        self.assertFalse(any(m.line in (1, 2, 3) for m in found))
+        self.assertTrue(any(m.line == 4 and m.operator == "True -> False" for m in found))
+        self.assertTrue(any(m.line == 5 and m.operator == "delete statement" for m in found))
+        self.assertTrue(any(m.line == 7 and m.operator == "< -> <=" for m in found))
+        self.assertTrue(any(m.line == 8 and m.operator == "return -> return None" for m in found))
+
 
 class ExplicitPythonGateTests(MutantJobCase):
     gate_lines = ["warm: true", "mutants: 2", f'"{sys.executable}" -m unittest discover -s tests']

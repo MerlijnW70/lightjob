@@ -133,7 +133,10 @@ def deletions(node, lines):
         if len(statements) < 2:
             continue
         for stmt in statements:
-            if stmt.lineno != stmt.end_lineno or isinstance(stmt, ast.Pass):
+            if stmt.lineno != stmt.end_lineno or isinstance(stmt, (ast.Pass, ast.Import, ast.ImportFrom)):
+                continue
+            if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == "__all__"):
                 continue
             if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
                 continue

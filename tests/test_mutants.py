@@ -418,9 +418,9 @@ class CoverageOverBudgetTests(MutantJobCase):
         self.assertTrue(report["checks"]["gate"]["passed"], report["checks"]["gate"])
         check = report["checks"]["mutants"]
         self.assertEqual({k: check[k] for k in ("made", "killed", "survived", "uncovered", "not_run", "budget")},
-                         {"made": 8, "killed": 0, "survived": 0, "uncovered": 0, "not_run": 8, "budget": 1})
+                         {"made": 7, "killed": 0, "survived": 0, "uncovered": 0, "not_run": 7, "budget": 1})
         self.assertEqual({(m["verdict"], m["reason"]) for m in check["mutants"]}, {("not_run", "budget")})
-        self.assertEqual(len(check["mutants"]), 8)
+        self.assertEqual(len(check["mutants"]), 7)
         self.assertEqual(sorted(check), ["budget", "cached", "killed", "made", "mutants", "n", "not_run", "passed",
                                          "seconds", "survived", "uncovered", "workers"])
         self.assertLess(check["seconds"], 20)
@@ -446,8 +446,6 @@ class MutantsOverBudgetTests(MutantJobCase):
         self.assertGreaterEqual(check["coverage"]["seconds"], 4)
         verdicts = [(m["line"], m["operator"], m["verdict"], m.get("reason")) for m in check["mutants"]]
         self.assertEqual(verdicts, [
-            (1, "delete statement", "killed", "failed"),
-            (2, "delete statement", "killed", "failed"),
             (6, "42 -> 43", "killed", "failed"),
             (6, "return -> return None", "killed", "failed"),
             (10, "4 -> 5", "not_run", "budget"),
@@ -458,12 +456,12 @@ class MutantsOverBudgetTests(MutantJobCase):
             (11, "delete statement", "not_run", "budget"),
         ])
         self.assertEqual({k: check[k] for k in ("made", "killed", "survived", "uncovered", "not_run", "budget")},
-                         {"made": 10, "killed": 4, "survived": 1, "uncovered": 0, "not_run": 5, "budget": 7.5})
+                         {"made": 8, "killed": 2, "survived": 1, "uncovered": 0, "not_run": 5, "budget": 7.5})
         self.assertGreaterEqual(check["seconds"], 7.4)
         self.assertLess(check["seconds"], 20)
         items = [(i["kind"], i["line"], i["verdict"]) for i in report["open_items"]]
         self.assertEqual(items, [("mutant", 10, "survived")])
         cache = json.loads((self.base / "state" / "jobs" / self.job / "mutants.json").read_text(encoding="utf-8"))
-        self.assertEqual(sorted(v["verdict"] for v in cache.values()), ["killed", "killed", "killed", "killed", "survived"])
+        self.assertEqual(sorted(v["verdict"] for v in cache.values()), ["killed", "killed", "survived"])
         answer = [{"id": report["open_items"][0]["id"], "accept": True, "why": "the sleep is not checked"}]
         self.assertTrue(self.app.verdict(self.job, True, "", answer)["verdict"]["pass"])
