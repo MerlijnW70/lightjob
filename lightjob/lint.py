@@ -1,6 +1,5 @@
 import fnmatch
 import re
-import shlex
 import subprocess
 import threading
 from pathlib import PurePosixPath
@@ -198,7 +197,7 @@ def ref_warnings(rows, items):
 
 def subcommands(command):
     try:
-        tokens = shlex.split(command, posix=True)
+        tokens = judge.split_command(command)
     except ValueError:
         tokens = command.split()
     parts = [[]]

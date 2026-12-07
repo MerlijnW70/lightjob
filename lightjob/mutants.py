@@ -3,7 +3,7 @@ import hashlib
 import json
 import os
 import re
-import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -182,31 +182,83 @@ def compiles(mutant):
 
 
 def make_mutants(clone, lines, n):
-    chosen = []
+    buckets = []
     for path in sorted(lines):
         full = Path(clone) / path
         if not full.is_file():
             continue
-        for mutant in file_mutants(path, full.read_bytes(), lines[path]):
-            if len(chosen) >= n:
-                return chosen
-            if compiles(mutant):
-                chosen.append(mutant)
+        valid = [m for m in file_mutants(path, full.read_bytes(), lines[path]) if compiles(m)]
+        if valid:
+            buckets.append(valid)
+    chosen = []
+    depth = 0
+    while len(chosen) < n:
+        added = False
+        for bucket in buckets:
+            if depth < len(bucket):
+                chosen.append(bucket[depth])
+                added = True
+                if len(chosen) >= n:
+                    return chosen
+        if not added:
+            break
+        depth += 1
     return chosen
 
 
-def unittest_args(commands):
+def split_parts(command):
+    try:
+        tokens = judge.split_command(command)
+    except ValueError:
+        return []
+    parts = [[]]
+    for token in tokens:
+        if token in ("&&", ";"):
+            parts.append([])
+        elif token.endswith(";"):
+            parts[-1].append(token[:-1])
+            parts.append([])
+        else:
+            parts[-1].append(token)
+    return [part for part in parts if part]
+
+
+def basename_of(token):
+    return token.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def unittest_command(commands):
     for command in reversed(commands):
-        try:
-            words = shlex.split(command)
-        except ValueError:
-            continue
-        if len(words) >= 3 and PYTHON_NAMES.fullmatch(os.path.basename(words[0])) and words[1:3] == ["-m", "unittest"]:
-            return words[3:]
+        for words in reversed(split_parts(command)):
+            if len(words) >= 3 and PYTHON_NAMES.fullmatch(basename_of(words[0])) and words[1:3] == ["-m", "unittest"]:
+                return words[0], words[3:]
     return None
 
 
-def run_harness(request, folder, name, cwd, env, timeout, log_path):
+def unittest_args(commands):
+    found = unittest_command(commands)
+    return None if found is None else found[1]
+
+
+def resolve_python(exe, clone, env):
+    if "/" in exe or "\\" in exe:
+        candidate = Path(exe)
+        if not candidate.is_absolute():
+            candidate = Path(clone) / candidate
+        if candidate.is_file():
+            return str(candidate.resolve())
+        if os.name == "nt" and not candidate.suffix:
+            with_exe = candidate.with_suffix(".exe")
+            if with_exe.is_file():
+                return str(with_exe.resolve())
+    elif "PATH" in env:
+        found = shutil.which(exe, path=env["PATH"])
+        if found:
+            return found
+    return sys.executable
+
+
+def run_harness(request, folder, name, cwd, env, timeout, log_path, python=None):
     folder.mkdir(parents=True, exist_ok=True)
     out = folder / f"{name}.out.json"
     request = {**request, "out": str(out)}
@@ -217,7 +269,7 @@ def run_harness(request, folder, name, cwd, env, timeout, log_path):
     start = time.monotonic()
     timed_out = False
     with open(log_path, "wb") as log:
-        proc = subprocess.Popen([sys.executable, str(HARNESS), str(request_path)], cwd=cwd, env=env,
+        proc = subprocess.Popen([python or sys.executable, str(HARNESS), str(request_path)], cwd=cwd, env=env,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **options)
         try:
             code = proc.wait(timeout=timeout)
@@ -249,10 +301,11 @@ def merge_coverage(outcomes, ids):
                      for path, lines in hits.items()}}
 
 
-def parallel_cover(argv, targets, tracer, folder, clone, run_env, limit, log_root):
+def parallel_cover(argv, targets, tracer, folder, clone, run_env, limit, log_root, python=None):
     start = time.monotonic()
     logs = Path(log_root) / "mutants"
-    listed = run_harness({"mode": "list", "argv": argv}, folder, "list", clone, run_env, limit, logs / "list.log")
+    listed = run_harness({"mode": "list", "argv": argv}, folder, "list", clone, run_env, limit, logs / "list.log",
+                         python=python)
     if listed["outcome"] is None:
         return {**listed, "seconds": round(time.monotonic() - start, 3), "groups": 0}
     ids = listed["outcome"]["tests"]
@@ -262,7 +315,7 @@ def parallel_cover(argv, targets, tracer, folder, clone, run_env, limit, log_roo
     def one(index):
         return run_harness({"mode": "cover", "argv": argv, "targets": targets, "tracer": tracer,
                             "tests": groups[index]}, folder, f"cover-{index + 1}", clone, run_env, left,
-                           logs / f"cover-{index + 1}.log")
+                           logs / f"cover-{index + 1}.log", python=python)
 
     with ThreadPoolExecutor(max_workers=len(groups)) as pool:
         runs = list(pool.map(one, range(len(groups))))
@@ -322,14 +375,16 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
     items = []
     if not mutants:
         return finish()
-    argv = unittest_args(gate.commands)
-    if argv is None:
+    found = unittest_command(gate.commands)
+    if found is None:
         return finish("the gate has no python -m unittest command")
+    exe, argv = found
+    python_exe = resolve_python(exe, clone, env)
     run_env = {**os.environ, **env, "PYTHONDONTWRITEBYTECODE": "1"}
     folder = Path(work) / "mutants"
     targets = sorted({norm(Path(clone) / path) for path in lines if (Path(clone) / path).is_file()})
     cover_limit = min(gate.timeout, deadline - time.monotonic())
-    cover = parallel_cover(argv, targets, tracer, folder, clone, run_env, cover_limit, log_root)
+    cover = parallel_cover(argv, targets, tracer, folder, clone, run_env, cover_limit, log_root, python=python_exe)
     if cover["timed_out"] and cover_limit < gate.timeout:
         record["mutants"] = [{**describe(m), "verdict": "not_run", "reason": "budget"} for m in mutants]
         record["not_run"] = len(mutants)
@@ -372,7 +427,7 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
         limit = time_limit(tests, coverage)
         ran = run_harness({"mode": "run", "argv": argv, "tests": tests, "target": norm(Path(clone) / mutant.file),
                            "source": str(source), "limits": test_limits(tests, coverage)}, folder, f"mutant-{index + 1}", clone, run_env, min(limit, room),
-                          Path(log_root) / "mutants" / f"{index + 1}.log")
+                          Path(log_root) / "mutants" / f"{index + 1}.log", python=python_exe)
         entry = {**describe(mutant), "tests": len(tests), "limit": round(limit, 3), "seconds": ran["seconds"],
                  "cached": False}
         if ran["timed_out"] and room < limit:

@@ -1,6 +1,7 @@
 import hashlib
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -69,6 +70,17 @@ def retried(run, again, attempts=GIT_ATTEMPTS, pause=time.sleep):
 def created_paths(patch):
     lines = Path(patch).read_text(encoding="utf-8", errors="replace").splitlines()
     return [after[6:] for before, after in zip(lines, lines[1:]) if before == "--- /dev/null" and after.startswith("+++ b/")]
+
+
+def split_command(command):
+    tokens = shlex.split(command, posix=False)
+    out = []
+    for token in tokens:
+        if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+            out.append(token[1:-1])
+        else:
+            out.append(token)
+    return out
 
 
 def no_window():
