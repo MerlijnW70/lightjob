@@ -937,6 +937,8 @@ class Lightjob:
                       "merge": judge.parse_merge(text) or gate.commands}
         if gate.max_rounds is not None:
             gate_brief["max_rounds"] = gate.max_rounds
+        if gate.max_diff is not None:
+            gate_brief["max_diff"] = gate.max_diff
         refs = context.parse_context(text)
         extra = {} if refs is None else {"context": context.context_items(job["repo"], job["commit"], refs)}
         if job.get("questions"):
@@ -1048,9 +1050,17 @@ class Lightjob:
         ).stdout
         shortcuts = judge.shortcut_hits(diff)
         comments = [] if gate.comments_allowed else judge.comment_hits(diff)
-        if not outside and not shortcuts and not comments:
+        over_diff = None
+        if gate.max_diff is not None:
+            stats = judge.diff_stats(diff)
+            if stats["total"] > gate.max_diff:
+                over_diff = {**stats, "max": gate.max_diff}
+        if not outside and not shortcuts and not comments and over_diff is None:
             return None
-        return {"outside": outside, "shortcuts": shortcuts, "comments": comments}
+        result = {"outside": outside, "shortcuts": shortcuts, "comments": comments}
+        if over_diff is not None:
+            result["diff"] = over_diff
+        return result
 
     def _record_clone(self, job_id, clone, head):
         write_atomic(self.store.job_dir(job_id) / "clone.json",

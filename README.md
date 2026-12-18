@@ -119,6 +119,7 @@ A line of the `lightjob-gate` block that does not start with one of these option
 | `repeat` | Run the last command this many times, from 2 to 50. |
 | `load` | Busy processes, from 0 to 256 or `auto`, kept running while the repeats run. |
 | `max-rounds` | Maximum delivery rounds from 1 to 20 before escalating to the poster. |
+| `max-diff` | Maximum total added and removed lines in a delivery diff, from 1 to 100000. |
 
 ## Resuming after a clear
 

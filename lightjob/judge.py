@@ -26,6 +26,8 @@ BUSY_LOOP = ("import os, sys, threading\n"
              "while True: pass\n")
 MIN_ROUNDS = 1
 MAX_ROUNDS = 20
+MIN_DIFF = 1
+MAX_DIFF = 100000
 
 SHORTCUT_MARKERS = (
     "TODO",
@@ -168,6 +170,7 @@ class GateSpec:
     repeat: int = 0
     load: int = 0
     max_rounds: int | None = None
+    max_diff: int | None = None
 
 
 SIBLING = re.compile(r"(?P<name>[A-Za-z0-9._-]+)=(?P<path>.+)@(?P<commit>[^@\s]+)")
@@ -175,7 +178,7 @@ ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 GATE_OPTIONS = ("timeout", "warm", "keep", "sibling", "comments", "mutants", "mutants-budget", "mutants-args",
-                "fast", "repeat", "load", "max-rounds")
+                "fast", "repeat", "load", "max-rounds", "max-diff")
 
 
 def parse_spec(text):
@@ -245,6 +248,11 @@ def parse_spec(text):
                 raise LightjobError(f"the gate line {line!r} must read max-rounds: <n> with n from "
                                     f"{MIN_ROUNDS} to {MAX_ROUNDS}")
             spec.max_rounds = int(value)
+        elif key == "max-diff":
+            if re.fullmatch(r"[0-9]+", value) is None or not MIN_DIFF <= int(value) <= MAX_DIFF:
+                raise LightjobError(f"the gate line {line!r} must read max-diff: <n> with n from "
+                                    f"{MIN_DIFF} to {MAX_DIFF}")
+            spec.max_diff = int(value)
         elif key == "fast":
             if not value:
                 raise LightjobError(f"the gate line {line!r} must name a command after fast:")
@@ -480,6 +488,17 @@ def added_lines(diff):
     for path, line_no, text, added in new_lines(diff):
         if added:
             yield path, line_no, text
+
+
+def diff_stats(diff):
+    added = 0
+    removed = 0
+    for line in diff.splitlines():
+        if line.startswith("+") and not line.startswith("+++ "):
+            added += 1
+        elif line.startswith("-") and not line.startswith("--- "):
+            removed += 1
+    return {"added": added, "removed": removed, "total": added + removed}
 
 
 def is_test_path(path):
@@ -837,6 +856,15 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root, mut
              "--src-prefix=a/", "--dst-prefix=b/", job["commit"], "HEAD"],
             cwd=clone,
         ).stdout
+        if gate.max_diff is not None:
+            stats = diff_stats(diff)
+            diff_check = {"passed": stats["total"] <= gate.max_diff, "max": gate.max_diff, **stats}
+            if stats["total"] > gate.max_diff:
+                diff_check["detail"] = (
+                    f"diff changed {stats['total']} line(s) (+{stats['added']}/-{stats['removed']}), "
+                    f"exceeding max-diff {gate.max_diff}"
+                )
+            checks["diff"] = diff_check
         hits = shortcut_hits(diff)
         if not gate.comments_allowed:
             comments = comment_hits(diff)
@@ -855,6 +883,8 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root, mut
             checks["holdout"] = {"passed": False, "detail": not_run, "timeout": timeout, "commands": []}
         if gate.mutants is not None:
             checks["mutants"] = {"passed": False, "detail": not_run, "n": gate.mutants}
+        if gate.max_diff is not None:
+            checks["diff"] = {"passed": False, "detail": not_run, "max": gate.max_diff}
 
     evidence_items = []
     if evidence is not None:
