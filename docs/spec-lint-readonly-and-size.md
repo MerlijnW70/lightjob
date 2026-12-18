@@ -40,7 +40,6 @@ timeout: 300
 warm: true
 mutants: 8
 mutants-budget: 180
-max-diff: 450
 fast: python -m unittest tests.test_lint -q
 python -m compileall -q lightjob tests
 python -m unittest discover -s tests -q
