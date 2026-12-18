@@ -762,3 +762,312 @@ class PostWarningTests(unittest.TestCase):
         answered = self.app.answer(job, "q2", "This.", SPEC, "HEAD")
         self.assertEqual([w["code"] for w in answered["warnings"]], ["ref"])
         self.assertNotIn("warnings", json.dumps(self.app.store.load_job(job)))
+
+
+RUST_CONTEXT_FILE = (
+    b"pub enum TileKind {\n"
+    b"    AshlarStone = 1,\n"
+    b"    Mortar,\n"
+    b"    Liquid(u8),\n"
+    b"    Door {\n"
+    b"        is_open: bool,\n"
+    b"    },\n"
+    b"}\n\n"
+    b"pub struct InputState {\n"
+    b"    pub torch_toggle: bool,\n"
+    b"    pub(crate) move_speed: f32,\n"
+    b"    raw_code: u32,\n"
+    b"}\n\n"
+    b"pub struct MaterialId(pub u8);\n\n"
+    b"impl MaterialId {\n"
+    b"    pub const ASHLAR_STONE: u8 = 1;\n"
+    b"    pub fn new(raw: u8) -> Self {\n"
+    b"        sibling_helper(raw);\n"
+    b"        Self(raw)\n"
+    b"    }\n"
+    b"}\n\n"
+    b"pub struct Boxed<T> {\n"
+    b"    pub inner_val: T,\n"
+    b"}\n\n"
+    b"impl<T> Boxed<T> {\n"
+    b"    pub const MAX_CAP: usize = 4;\n"
+    b"}\n\n"
+    b"// impl MaterialId {\n"
+    b"//     pub const FAKE_CONST: u8 = 9;\n"
+    b"// }\n\n"
+    b"pub fn context_fn(x: u8) -> u8 {\n"
+    b"    sibling_helper(x)\n"
+    b"}\n\n"
+    b"pub fn sibling_helper(x: u8) -> u8 {\n"
+    b"    x\n"
+    b"}\n"
+)
+RUST_CONTEXT_TEST = (
+    b"#[test]\nfn pins_all() {\n"
+    b"    assert_eq!(MaterialId::ASHLAR_STONE, 1);\n"
+    b"    assert_eq!(MaterialId::new(1), MaterialId(1));\n"
+    b"    assert_eq!(input.torch_toggle, true);\n"
+    b"    assert_eq!(TileKind::AshlarStone, 1);\n"
+    b"    assert_eq!(Boxed::MAX_CAP, 4);\n"
+    b"    assert_eq!(context_fn(1), 1);\n"
+    b"    assert_eq!(sibling_helper(1), 1);\n"
+    b"}\n"
+)
+
+
+class ReadOnlyContextTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+
+    def test_declared_names_python(self):
+        snippet = (
+            "def first_fn():\n"
+            "    local_var = 1\n"
+            "    sibling_call()\n"
+            "async def second_fn():\n"
+            "    inner = 2\n"
+            "TOP_CONST = 10\n"
+            "CHAIN_A = CHAIN_B = 20\n"
+            "x == 1\n"
+            "# def commented_fn():\n"
+            "class MyClass:\n"
+            "    CLASS_VAL = 3\n"
+            "    def method_one(self):\n"
+            "        local_in_method = 4\n"
+            "    AFTER_METHOD = 5\n"
+        )
+        found = lint.declared_names(snippet, "src/mod.py")
+        self.assertEqual(found, {"first_fn", "second_fn", "TOP_CONST", "CHAIN_A", "CHAIN_B",
+                                 "MyClass", "CLASS_VAL", "method_one", "AFTER_METHOD"})
+
+    def test_declared_names_brace_languages(self):
+        rust_snippet = (
+            "pub fn alpha_fn() -> u32 {\n"
+            "    let local_x = beta_call();\n"
+            "    FakeLit { fake_field: 1 };\n"
+            "    local_x\n"
+            "}\n"
+            "pub const fn gamma_fn() -> u32 { 1 }\n"
+            "pub struct InputState {\n"
+            "    pub torch_toggle: bool,\n"
+            "    raw_code: u32,\n"
+            "}\n"
+            "pub enum TileKind {\n"
+            "    AshlarStone = 1,\n"
+            "    Mortar,\n"
+            "    Liquid(u8),\n"
+            "    Door {\n"
+            "        is_open: bool,\n"
+            "    },\n"
+            "}\n"
+            "pub const MAX_TILES: usize = 8;\n"
+            "pub static GLOBAL_FLAG: bool = false;\n"
+            "pub static mut MUT_COUNT: usize = 0;\n"
+            "pub trait Drawable {\n"
+            "    fn draw_tile(&self);\n"
+            "}\n"
+            "pub type TileIndex = u16;\n"
+            "// pub fn ignored_fn() {}\n"
+        )
+        self.assertEqual(lint.declared_names(rust_snippet, "src/tile.rs"), {
+            "alpha_fn", "gamma_fn", "InputState", "torch_toggle", "raw_code", "TileKind",
+            "AshlarStone", "Mortar", "Liquid", "Door", "is_open", "MAX_TILES", "GLOBAL_FLAG",
+            "MUT_COUNT", "Drawable", "draw_tile", "TileIndex",
+        })
+        js_snippet = (
+            "export class OrbitView {\n"
+            "}\n"
+            "export const MAX_ORBITS = 3;\n"
+            "export async function sampleField(x) {\n"
+            "  return helperCall(x);\n"
+            "}\n"
+            "export type OrbitId = number;\n"
+        )
+        self.assertEqual(lint.declared_names(js_snippet, "src/view.ts"),
+                         {"OrbitView", "MAX_ORBITS", "sampleField", "OrbitId"})
+
+    def test_is_read(self):
+        self.assertIs(lint.is_read("MaterialId::ASHLAR_STONE", {"MaterialId"}), True)
+        self.assertIs(lint.is_read("input.torch_toggle", {"torch_toggle"}), True)
+        self.assertIs(lint.is_read("tool_beta", {"tool_alpha"}), False)
+        self.assertIs(lint.is_read("foo(1)", {"foo(1)"}), True)
+        self.assertIs(lint.is_read("foo(1)", {"foo"}), True)
+        self.assertIs(lint.is_read("foo[0]", {"foo"}), True)
+        self.assertIs(lint.is_read("Type::new(arg)", {"Type"}), True)
+        self.assertIs(lint.is_read("Type::new(arg)", {"new"}), True)
+        self.assertIs(lint.is_read("a::b::c", {"a"}), True)
+        self.assertIs(lint.is_read("a::b::c", {"c"}), True)
+        self.assertIs(lint.is_read("a::b::c", {"b"}), False)
+        self.assertIs(lint.is_read("a.b.c", {"c"}), True)
+        self.assertIs(lint.is_read("a.b.c", {"a"}), False)
+        self.assertIs(lint.is_read("a.b.c", {"b"}), False)
+        self.assertIs(lint.is_read("obj.field[0]", {"field"}), True)
+
+    def test_context_read_names_zero_reads_without_context_and_batches_reads(self):
+        repo, commit = make_repo(self.folder, {
+            "src/a.py": b"def alpha_fn():\n    beta_fn()\nCONST_A = 1\nCONST_B = 2\n",
+            "src/mat.rs": RUST_CONTEXT_FILE,
+        })
+        tree = CountingTree(repo, commit)
+        self.addCleanup(tree.close)
+        self.assertEqual(lint.context_read_names(tree, lint_spec()), set())
+        self.assertEqual(tree.calls, 0)
+        bad_spec = lint_spec(extra=("```lightjob-context", "not-a-valid-ref", "```"))
+        self.assertEqual(lint.context_read_names(tree, bad_spec), set())
+        self.assertEqual(tree.calls, 0)
+        rich = lint_spec(extra=(
+            "```lightjob-context",
+            "src/a.py:1-2",
+            "src/a.py:3-3",
+            "src/a.py:4-4",
+            "src/a.py:1-99",
+            "src/missing.py:1-2",
+            "src/mat.rs#TileKind",
+            "src/mat.rs#MaterialId",
+            "src/mat.rs#Boxed",
+            "src/mat.rs#NOPE",
+            "```",
+        ))
+        names = lint.context_read_names(tree, rich)
+        self.assertEqual(tree.calls, 1)
+        self.assertTrue({"alpha_fn", "CONST_A", "CONST_B", "TileKind", "AshlarStone", "MaterialId", "ASHLAR_STONE",
+                         "new", "Boxed", "inner_val", "MAX_CAP"} <= names)
+        self.assertNotIn("beta_fn", names)
+        self.assertNotIn("sibling_helper", names)
+        self.assertNotIn("FAKE_CONST", names)
+
+    def test_pinned_suppression_for_rust_context_and_sibling_still_warned(self):
+        repo, commit = make_repo(self.folder, {
+            "src/mat.rs": RUST_CONTEXT_FILE,
+            "tests/mat.rs": RUST_CONTEXT_TEST,
+        })
+        tree = CountingTree(repo, commit)
+        self.addCleanup(tree.close)
+        spec = lint_spec(
+            requirements=("R1: read `MaterialId::ASHLAR_STONE`, `MaterialId::new(arg)`, `input.torch_toggle`, "
+                          "`TileKind::AshlarStone`, `Boxed::MAX_CAP`, `context_fn`, and `sibling_helper`.",),
+            gate=("cargo test",),
+            scope=("src/**",),
+            extra=(
+                "```lightjob-context",
+                "src/mat.rs#MaterialId",
+                "src/mat.rs#InputState",
+                "src/mat.rs#TileKind",
+                "src/mat.rs#Boxed",
+                "src/mat.rs#context_fn",
+                "```",
+            ),
+        )
+        found = [w["text"] for w in lint.warnings(tree, SPEC, spec.encode()) if w["code"] == "pinned"]
+        self.assertEqual(found, ["sibling_helper"])
+        ranged = lint_spec(
+            requirements=("R1: read `input.torch_toggle` and `sibling_helper`.",),
+            gate=("cargo test",),
+            scope=("src/**",),
+            extra=("```lightjob-context", "src/mat.rs:10-14", "```"),
+        )
+        found_ranged = [w["text"] for w in lint.warnings(tree, SPEC, ranged.encode()) if w["code"] == "pinned"]
+        self.assertEqual(found_ranged, ["sibling_helper"])
+
+    def test_context_fn_does_not_pull_impl_blocks(self):
+        repo, commit = make_repo(self.folder, {
+            "src/mat.rs": b"pub fn context_fn() {}\nimpl context_fn {\n    pub const LEAK_CONST: u8 = 1;\n}\n",
+        })
+        tree = CountingTree(repo, commit)
+        self.addCleanup(tree.close)
+        spec = lint_spec(extra=("```lightjob-context", "src/mat.rs#context_fn", "```"))
+        names = lint.context_read_names(tree, spec)
+        self.assertEqual(names, {"context_fn"})
+
+
+class CallSuffixEnumerationTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+
+    def test_existing_names_with_call_or_index_suffix_are_not_enumerated(self):
+        repo, commit = make_repo(self.folder, {
+            "src/server.py": b"def job_gate(): pass\ndef job_brief(): pass\ndef job_post(): pass\n",
+            "tests/test_server.py": b"TOOLS = ['job_gate', 'job_brief', 'job_post']\n",
+        })
+        tree = CountingTree(repo, commit)
+        self.addCleanup(tree.close)
+        spec = lint_spec(
+            requirements=('R1: call `job_gate(full=true)` and check `job_brief["gate"]` and `fn(job_shiny)`.',),
+            gate=("python -m unittest discover -s tests -q",),
+            scope=("src/**",),
+        )
+        found = [w["text"] for w in lint.warnings(tree, SPEC, spec.encode()) if w["code"] == "enumeration"]
+        self.assertEqual(found, [])
+        new_spec = lint_spec(
+            requirements=("R1: add `job_shiny(full=true)`.",),
+            gate=("python -m unittest discover -s tests -q",),
+            scope=("src/**",),
+        )
+        found_new = [w["text"] for w in lint.warnings(tree, SPEC, new_spec.encode()) if w["code"] == "enumeration"]
+        self.assertEqual(found_new, ["job_shiny(full=true)"])
+
+
+class SizeWarningTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+
+    def test_thresholds_and_constants(self):
+        self.assertEqual(lint.SIZE_RS_LINES, 600)
+        self.assertEqual(lint.SIZE_MAX_DIFF, 1000)
+
+    def test_cargo_mutants_size_threshold_and_non_cargo_skips_reads(self):
+        rs_300 = b"fn line() {}\n" * 300
+        rs_301 = b"fn line() {}\n" * 301
+        files_600 = {
+            "src/a.rs": rs_300,
+            "src/b.rs": rs_300,
+            "src/tests/t.rs": rs_300,
+            "src/other.py": b"x = 1\n" * 500,
+            "outside/big.rs": rs_300,
+        }
+        repo_600, commit_600 = make_repo(self.folder / "r600", files_600)
+        tree_600 = CountingTree(repo_600, commit_600)
+        self.addCleanup(tree_600.close)
+        spec_cargo = lint_spec(gate=("mutants: cargo", "cargo test"), scope=("src/**",))
+        found_600 = [w for w in lint.warnings(tree_600, SPEC, spec_cargo.encode()) if w["code"] == "size"]
+        self.assertEqual(found_600, [])
+
+        files_601 = {**files_600, "src/b.rs": rs_301}
+        repo_601, commit_601 = make_repo(self.folder / "r601", files_601)
+        tree_601 = CountingTree(repo_601, commit_601)
+        self.addCleanup(tree_601.close)
+        found_601 = [w for w in lint.warnings(tree_601, SPEC, spec_cargo.encode()) if w["code"] == "size"]
+        self.assertEqual(len(found_601), 1)
+        self.assertEqual(found_601[0]["line"], 12)
+        self.assertEqual(found_601[0]["text"], "mutants: cargo")
+        self.assertIn("601", found_601[0]["hint"])
+        self.assertIn("mutants-budget", found_601[0]["hint"])
+
+        tree_non_cargo = CountingTree(repo_601, commit_601)
+        self.addCleanup(tree_non_cargo.close)
+        gate_non_cargo = parse_spec(lint_spec(gate=("mutants: 8", "cargo test"), scope=("src/**",)))
+        scope = [lint.judge.glob_regex("src/**")]
+        self.assertEqual(lint.size_warnings(tree_non_cargo, lint.spec_rows(spec_cargo), scope, gate_non_cargo), [])
+        self.assertEqual(tree_non_cargo.calls, 0)
+
+    def test_max_diff_size_threshold_and_invalid_gate(self):
+        repo, commit = make_repo(self.folder, {"src/a.py": b"x = 1\n"})
+        tree = CountingTree(repo, commit)
+        self.addCleanup(tree.close)
+        spec_1000 = lint_spec(gate=("max-diff: 1000", "python -m unittest discover -s tests -q"), scope=("src/**",))
+        self.assertEqual([w for w in lint.warnings(tree, SPEC, spec_1000.encode()) if w["code"] == "size"], [])
+
+        spec_1001 = lint_spec(
+            requirements=("R1: answer() returns 42.",),
+            gate=("warm: true", "max-diff: 1001", "python -m unittest discover -s tests -q"),
+            scope=("src/**",),
+            extra=("```text", "max-diff: 1001", "```"),
+        )
+        found = [w for w in lint.warnings(tree, SPEC, spec_1001.encode()) if w["code"] == "size"]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["line"], 13)
+        self.assertEqual(found[0]["text"], "max-diff: 1001")
+        self.assertIn("1000", found[0]["hint"])
+
+        spec_invalid = lint_spec(gate=("timeout: x", "max-diff: 1500", "cargo test"), scope=("src/**",))
+        self.assertEqual([w for w in lint.warnings(tree, SPEC, spec_invalid.encode()) if w["code"] == "size"], [])

@@ -10,6 +10,8 @@ from .store import LightjobError
 BLOB_LIMIT = 1024 * 1024
 BINARY_PROBE = 8192
 FILE_CAP = 5
+SIZE_RS_LINES = 600
+SIZE_MAX_DIFF = 1000
 VAGUE_WORDS = ("slow", "smooth", "nice", "good", "better", "robust", "properly", "appropriate", "reasonable",
                "simple", "easy", "user-friendly", "mooi", "snel", "goed")
 VAGUE = re.compile(r"(?<!\w)(" + "|".join(re.escape(word) for word in VAGUE_WORDS) + r")(?!\w)", re.I)
@@ -38,6 +40,18 @@ QUOTES = ('"', "'", "`") + TRIPLE
 JS_TEST = re.compile(r"(?<![\w.$])(?:test|it)\s*\(")
 UNITTEST_VALUES = {"-s": "start", "--start-directory": "start", "-p": "pattern", "--pattern": "pattern",
                    "-t": "top", "--top-level-directory": "top", "-k": "k", "--durations": "durations"}
+PY_DECL = re.compile(r"^\s*(async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
+PY_ASSIGN = re.compile(r"^\s*((?:[A-Za-z_][A-Za-z0-9_]*\s*=(?!=)\s*)+)")
+BRACE_FN = re.compile(
+    r"^\s*(?:(?:pub(?:\s*\([^)]*\))?|export|default|async|unsafe|const|extern(?:\s+\"[^\"]*\")?)\s+)*"
+    r"(?:fn|function)\s*\*?\s*([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+BRACE_ITEM = re.compile(
+    r"^\s*(?:(?:pub(?:\s*\([^)]*\))?|export|default|unsafe|declare)\s+)*"
+    r"(?:struct|enum|const|static(?:\s+mut)?|trait|type|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+BRACE_FIELD = re.compile(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:(?!:)\s*\S")
+BRACE_VARIANT = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:=(?!=)|,|\([^;{}]*\)\s*,?\s*$|\{)")
 
 
 def spec_faults(repo, commit, text):
@@ -338,6 +352,89 @@ def context_names(text):
     return names
 
 
+def base_name(name):
+    return re.split(r"[(\[]", name)[0]
+
+
+def declared_names(snippet, path):
+    lang = PurePosixPath(path).suffix[1:]
+    lines = mask(snippet, lang).split("\n")
+    names = set()
+    skip_until = 0
+    if lang == "py":
+        for index, line in enumerate(lines):
+            if index < skip_until:
+                continue
+            found = PY_DECL.match(line)
+            if found:
+                names.add(found.group(2))
+                if found.group(1) != "class":
+                    skip_until = context.python_end(lines, index)
+            elif (assigned := PY_ASSIGN.match(line)):
+                names.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", assigned.group(1)))
+    else:
+        for index, line in enumerate(lines):
+            if index < skip_until:
+                continue
+            found = BRACE_FN.match(line)
+            if found:
+                names.add(found.group(1))
+                skip_until = context.brace_end(lines, index)
+            elif (found := BRACE_ITEM.match(line) or BRACE_FIELD.match(line) or BRACE_VARIANT.match(line)):
+                names.add(found.group(1))
+    return names
+
+
+def context_read_names(tree, text):
+    names = context_names(text)
+    refs = context.parse_context(text) or []
+    parsed = []
+    for ref in refs:
+        ranged = context.RANGE.fullmatch(ref)
+        named = context.NAMED.fullmatch(ref)
+        if ranged is not None:
+            parsed.append(("range", ranged.group("path"), int(ranged.group("start")), int(ranged.group("end")), ref))
+        elif named is not None:
+            parsed.append(("named", named.group("path"), named.group("name"), None, ref))
+    if not parsed:
+        return names
+    texts = tree.read(list(dict.fromkeys(item[1] for item in parsed)))
+    for kind, path, first, second, ref in parsed:
+        if path not in texts:
+            continue
+        lines = texts[path].splitlines()
+        if kind == "range":
+            if 1 <= first <= second <= len(lines):
+                names |= declared_names("\n".join(lines[first - 1:second]), path)
+        else:
+            try:
+                start, end = context.definition(lines, path, first, ref)
+            except LightjobError:
+                continue
+            names |= declared_names("\n".join(lines[start - 1:end]), path)
+            if path.endswith(".rs") and re.search(r"\b(?:struct|enum)\s+" + re.escape(first) + r"\b", lines[start - 1]):
+                masked = mask(texts[path], "rs").splitlines()
+                impl_pat = re.compile(r"^\s*impl(?:\s*<[^>]*>)?\s+" + re.escape(first) + r"\b")
+                for index, line in enumerate(masked):
+                    if impl_pat.match(line):
+                        impl_end = context.brace_end(masked, index)
+                        names |= declared_names("\n".join(lines[index:impl_end]), path)
+    return names
+
+
+def is_read(name, read):
+    base = base_name(name)
+    if name in read or base in read:
+        return True
+    if "::" in base:
+        parts = base.split("::")
+        if parts[0] in read or parts[-1] in read:
+            return True
+    if "." in base and base.split(".")[-1] in read:
+        return True
+    return False
+
+
 def mask(text, lang):
     out = list(text)
     comment = "#" if lang == "py" else "//"
@@ -463,7 +560,7 @@ def pinned_warnings(tree, names, scope, commands, items, read):
     bodies = {path: pinning_bodies(text, path) for path, text in texts.items()}
     found = []
     for name, number in names.items():
-        if name in read:
+        if is_read(name, read):
             continue
         pattern = word(name)
         files = [path for path, chunks in bodies.items() if any(pattern.search(chunk) for chunk in chunks)]
@@ -503,8 +600,9 @@ def enumeration_warnings(tree, names, scope, rel, items):
     groups = {}
     found = []
     for name, number in names.items():
-        prefix = ENUM_PREFIX.match(name)
-        if prefix is None or occurs(name):
+        base = base_name(name)
+        prefix = ENUM_PREFIX.match(base)
+        if prefix is None or occurs(base):
             continue
         sibling = re.compile(r"(?<!\w)" + re.escape(prefix.group(0)) + r"\w+")
         files = []
@@ -531,6 +629,35 @@ def option_warnings(rows):
     return found
 
 
+def gate_option_line(rows, key):
+    block = None
+    pattern = re.compile(r"\s*" + re.escape(key) + r":\s*")
+    for number, line, _ in rows:
+        if judge.FENCE_LINE.match(line):
+            block = None if block else line.strip().strip("`").strip()
+        elif block == "lightjob-gate" and pattern.match(line):
+            return number, line.strip()
+
+
+def size_warnings(tree, rows, scope, gate):
+    found = []
+    if gate.mutants == "cargo":
+        rs_files = [path for path in tree.paths
+                    if path.endswith(".rs") and not is_test_file(path) and any(r.match(path) for r in scope)]
+        total = sum(len(text.splitlines()) for text in tree.read(rs_files).values())
+        if total > SIZE_RS_LINES:
+            number, line = gate_option_line(rows, "mutants")
+            found.append(warning("size", number, line,
+                                 f"scope covers {total} Rust lines (over {SIZE_RS_LINES}); split the scope or raise "
+                                 "mutants-budget"))
+    if gate.max_diff is not None and gate.max_diff > SIZE_MAX_DIFF:
+        number, line = gate_option_line(rows, "max-diff")
+        found.append(warning("size", number, line,
+                             f"max-diff is {gate.max_diff}, which exceeds {SIZE_MAX_DIFF} lines; consider splitting "
+                             "the job"))
+    return found
+
+
 def warnings(tree, rel, data):
     text = data.decode("utf-8", "replace").replace("\r\n", "\n")
     rows = spec_rows(text)
@@ -545,14 +672,15 @@ def warnings(tree, rel, data):
     found += vague_warnings(items) + ref_warnings(rows, items) + option_warnings(rows)
     scope = [judge.glob_regex(glob) for glob in judge.fenced_block(text, "lightjob-scope") or []]
     try:
-        commands = judge.parse_spec(text).commands
+        gate = judge.parse_spec(text)
     except LightjobError:
-        commands = None
-    if commands is not None:
-        found += untested_warnings(tree, rows, scope, commands)
+        gate = None
+    if gate is not None:
+        found += untested_warnings(tree, rows, scope, gate.commands)
+        found += size_warnings(tree, rows, scope, gate)
     names = spec_names(tree, rows)
-    if commands is not None:
-        found += pinned_warnings(tree, names, scope, commands, items, context_names(text))
+    if gate is not None:
+        found += pinned_warnings(tree, names, scope, gate.commands, items, context_read_names(tree, text))
     if names:
         found += enumeration_warnings(tree, names, scope, rel, items)
     return sorted(found, key=lambda item: item["line"])
