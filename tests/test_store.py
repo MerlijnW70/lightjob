@@ -5,7 +5,6 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from lightjob import store
 from lightjob.judge import GIT_ATTEMPTS, GIT_PAUSE, created_paths, denied, retried, undo_failed
@@ -206,8 +205,15 @@ class GitRetryTests(unittest.TestCase):
             anonymous = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))}
             anonymous.update({"GIT_CONFIG_GLOBAL": str(empty), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_COUNT": "1",
                               "GIT_CONFIG_KEY_0": "user.useConfigOnly", "GIT_CONFIG_VALUE_0": "true"})
-            with mock.patch.dict(os.environ, anonymous, clear=True):
-                undo_failed(["am", "--quiet", str(patch)], repo)
+            root = str(Path(__file__).resolve().parents[1])
+            existing = anonymous.get("PYTHONPATH")
+            anonymous["PYTHONPATH"] = f"{root}{os.pathsep}{existing}" if existing else root
+            script = ("import sys; from pathlib import Path; "
+                      "from lightjob.judge import undo_failed; "
+                      "undo_failed(['am', '--quiet', sys.argv[1]], Path(sys.argv[2]))")
+            undone = subprocess.run([sys.executable, "-c", script, str(patch), str(repo)],
+                                    env=anonymous, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual(undone.returncode, 0, undone.stderr)
             self.assertFalse((repo / ".git" / "rebase-apply").exists())
             self.assertEqual((repo / "a.txt").read_text(encoding="utf-8"), "other\n")
 
