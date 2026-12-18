@@ -3,7 +3,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from lightjob.context import context_items
+from lightjob.context import context_items, resolve
 from lightjob.jobs import FINAL_MESSAGE
 from lightjob.server import brief_answer, tool_result
 from lightjob.store import LightjobError
@@ -75,6 +75,59 @@ RUST_LINES = [
     "",
     "fn open() {",
     "    let a = 1;",
+]
+RUST_ITEM_LINES = [
+    "// pub enum Ignored {}",
+    "// pub const HIDDEN: i32 = 1;",
+    "    // pub trait IndentedIgnored {}",
+    "",
+    "pub fn inspect(p: *const Point, s: &'static State) -> i32 { 0 }",
+    "",
+    "pub const FIXED_DT: f32 = 1.0 / 60.0;",
+    "pub type NodeId = u16;",
+    "pub static COUNT: usize = 0;",
+    "pub static mut TOTAL: usize = 1;",
+    "",
+    "pub const LUT: [u8; 2] = [",
+    "    1,",
+    "    2,",
+    "];",
+    "",
+    "pub const ORIGIN: Point = Point {",
+    "    x: 0,",
+    "    y: 0,",
+    "};",
+    "",
+    "pub const POINTS: [Point; 2] = [",
+    "    Point { x: 0 },",
+    "    Point { x: 1 },",
+    "];",
+    "",
+    "pub enum State {",
+    "    Idle = 0,",
+    "    Walk = 1,",
+    "}",
+    "",
+    "pub enum InlineState { Idle = 0, Walk = 1 }",
+    "",
+    "pub trait Mover {",
+    "    fn step(&mut self, dt: f32);",
+    "}",
+    "",
+    "pub const fn answer() -> i32 { 42 }",
+]
+JS_LINES = [
+    "// export const HIDDEN = 0;",
+    "export const LIMIT = 10;",
+    "",
+    "export const CONFIG = {",
+    "    limit: 10,",
+    "};",
+    "",
+    "export const STEPS = [",
+    "    1,",
+    "    2,",
+    "];",
 ]
 BIG = "\n".join("y" * 99 for _ in range(130))
 EXACT = "z" * 12000
@@ -150,6 +203,57 @@ class RustNameTests(ContextCase):
 
     def test_unclosed_fn_runs_to_the_end(self):
         self.assertEqual(self.items(["src/lib.rs#open"])[0]["text"], lines(RUST_LINES, 29, 30))
+
+
+class BraceItemTests(ContextCase):
+    extra_files = ContextCase.extra_files + (
+        ("src/items.rs", "\n".join(RUST_ITEM_LINES) + "\n"),
+        ("src/config.js", "\n".join(JS_LINES) + "\n"),
+    )
+
+    def resolved(self, ref):
+        return resolve(str(self.repo), self.ctx_commit, ref)
+
+    def test_single_line_const_type_and_static(self):
+        self.assertEqual(self.resolved("src/items.rs#FIXED_DT"), "pub const FIXED_DT: f32 = 1.0 / 60.0;")
+        self.assertEqual(self.items(["src/items.rs#FIXED_DT"])[0]["text"], "pub const FIXED_DT: f32 = 1.0 / 60.0;")
+        self.assertEqual(self.resolved("src/items.rs#NodeId"), "pub type NodeId = u16;")
+        self.assertEqual(self.items(["src/items.rs#NodeId"])[0]["text"], "pub type NodeId = u16;")
+        self.assertEqual(self.resolved("src/items.rs#COUNT"), "pub static COUNT: usize = 0;")
+        self.assertEqual(self.items(["src/items.rs#COUNT"])[0]["text"], "pub static COUNT: usize = 0;")
+        self.assertEqual(self.resolved("src/items.rs#TOTAL"), "pub static mut TOTAL: usize = 1;")
+        with self.assertRaises(LightjobError):
+            self.resolved("src/items.rs#mut")
+
+    def test_multiline_array_and_struct_const(self):
+        self.assertEqual(self.items(["src/items.rs#LUT"])[0]["text"], lines(RUST_ITEM_LINES, 12, 15))
+        self.assertEqual(self.resolved("src/items.rs#LUT"), lines(RUST_ITEM_LINES, 12, 15))
+        self.assertEqual(self.items(["src/items.rs#ORIGIN"])[0]["text"], lines(RUST_ITEM_LINES, 17, 20))
+        self.assertEqual(self.items(["src/items.rs#POINTS"])[0]["text"], lines(RUST_ITEM_LINES, 22, 25))
+
+    def test_enum_and_trait_blocks(self):
+        self.assertEqual(self.items(["src/items.rs#State"])[0]["text"], lines(RUST_ITEM_LINES, 27, 30))
+        self.assertEqual(self.resolved("src/items.rs#State"), lines(RUST_ITEM_LINES, 27, 30))
+        self.assertEqual(self.items(["src/items.rs#InlineState"])[0]["text"],
+                         "pub enum InlineState { Idle = 0, Walk = 1 }")
+        self.assertEqual(self.items(["src/items.rs#Mover"])[0]["text"], lines(RUST_ITEM_LINES, 34, 36))
+
+    def test_const_fn_resolves_name_and_not_fn_keyword(self):
+        self.assertEqual(self.items(["src/items.rs#answer"])[0]["text"], "pub const fn answer() -> i32 { 42 }")
+        with self.assertRaises(LightjobError):
+            self.items(["src/items.rs#fn"])
+
+    def test_javascript_export_const_items(self):
+        self.assertEqual(self.items(["src/config.js#LIMIT"])[0]["text"], "export const LIMIT = 10;")
+        self.assertEqual(self.items(["src/config.js#CONFIG"])[0]["text"], lines(JS_LINES, 4, 6))
+        self.assertEqual(self.items(["src/config.js#STEPS"])[0]["text"], lines(JS_LINES, 8, 11))
+        with self.assertRaises(LightjobError):
+            self.items(["src/config.js#HIDDEN"])
+
+    def test_commented_declarations_are_ignored(self):
+        for ref in ("src/items.rs#Ignored", "src/items.rs#HIDDEN", "src/items.rs#IndentedIgnored"):
+            with self.assertRaises(LightjobError):
+                self.items([ref])
 
 
 class RangeTests(ContextCase):

@@ -7,7 +7,7 @@ CONTEXT_CAP = 12000
 RANGE = re.compile(r"(?P<path>[^#]+):(?P<start>[0-9]+)-(?P<end>[0-9]+)")
 NAMED = re.compile(r"(?P<path>[^#]+)#(?P<name>[A-Za-z_][A-Za-z0-9_]*)")
 PYTHON_DEF = r"\s*(?:async\s+def|def|class)\s+{}\b"
-BRACE_DEF = r".*\b(?:fn|struct|impl|class|function)(?:\s*<[^>]*>)?\s+{}\b"
+BRACE_DEF = r"(?!\s*//).*(?:^|\s)(?:fn|struct|impl|class|function|enum|trait|type|const(?!\s+(?:fn|unsafe|extern)\b)|static(?:\s+mut)?(?!\s+mut\b))(?:\s*<[^>]*>)?\s+{}\b"
 
 
 def parse_context(text):
@@ -50,7 +50,7 @@ def brace_end(lines, index):
                 nest -= 1
             elif char == "{":
                 depth += 1
-                opened = True
+                opened = opened or nest == 0
             elif char == "}":
                 depth -= 1
             elif char == ";" and nest == 0 and not opened:
