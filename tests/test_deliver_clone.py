@@ -343,6 +343,35 @@ class GateLogTests(GateLogCase):
         self.full_gate()
         self.assertEqual(sorted(p.name for p in self.gates().iterdir()), ["1", "5", "6", "7", "notes"])
 
+    def test_binary_file_delivers_judges_and_merges_and_preserves_autocrlf(self):
+        from lightjob import judge as lj_judge
+        git(["config", "--local", "core.autocrlf", "false"], self.repo)
+        spec_path = self.repo / "specs" / "bin.md"
+        spec_path.parent.mkdir(parents=True, exist_ok=True)
+        spec_path.write_text(
+            "# Binary\n\n## Requirements\n\nR1: Add binary data.\n\n## Edge cases\n\nE1: Null bytes survive.\n\n```lightjob-scope\nsrc/data.bin\n```\n\n```lightjob-gate\npython -c \"assert open('src/data.bin','rb').read() == b'\\x00\\x01\\xff\\xfe'\"\nmutants: off\n```\n",
+            encoding="utf-8",
+        )
+        git(["add", "-A"], self.repo)
+        git(["commit", "--quiet", "-m", "add bin spec"], self.repo)
+        base = git(["rev-parse", "HEAD"], self.repo)
+        jid = self.app.post(repo=str(self.repo), commit=base, spec="specs/bin.md", bounty=10, title="Binary job")["id"]
+        worker = self.base / "bin-worker"
+        lj_judge.fresh_clone(str(self.repo), base, worker)
+        self.assertEqual(git(["config", "--local", "--get", "core.autocrlf"], worker), "false")
+        (worker / "src" / "data.bin").write_bytes(b"\x00\x01\xff\xfe")
+        git(["add", "-A"], worker)
+        git(["commit", "--quiet", "-m", "add binary"], worker)
+        self.app.gate(jid, str(worker), full=True)
+        self.app.deliver(jid, clone=str(worker), notes="# Notes\n\nAdded binary.\n\n## Deviations\n\nnone\n")
+        report = self.app.judge(jid)
+        self.assertTrue(report["passed"], report)
+        self.app.verdict(jid, True, "ok", [])
+        self.app.pay(jid)
+        merged = self.app.merge(jid)
+        self.assertTrue(merged["merged"], merged)
+        self.assertEqual((self.repo / "src" / "data.bin").read_bytes(), b"\x00\x01\xff\xfe")
+
 
 class BriefTests(CloneCase):
     def test_brief_gives_the_clone_way_first(self):

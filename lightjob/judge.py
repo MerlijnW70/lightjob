@@ -735,7 +735,13 @@ def is_clone(path):
 
 
 def fresh_clone(repo, commit, clone):
-    git(["clone", "--quiet", "--shared", "--no-checkout", repo, str(clone)], cwd=clone.parent)
+    cfg = git(["config", "--local", "--get", "core.autocrlf"], cwd=repo, check=False)
+    autocrlf = cfg.stdout.strip() if cfg.returncode == 0 else ""
+    args = ["clone", "--quiet", "--shared", "--no-checkout"]
+    if autocrlf:
+        args += ["-c", f"core.autocrlf={autocrlf}"]
+    args += [repo, str(clone)]
+    git(args, cwd=clone.parent)
     git(["checkout", "--quiet", "--force", "--detach", commit], cwd=clone)
 
 

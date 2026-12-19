@@ -46,6 +46,10 @@ class MeasuredTests(unittest.TestCase):
         notes = "1 s\n```\n2 s\n```\n3 s\n~~~\n4 s\n~~~\n5 s\n"
         self.assertEqual([n for _, n, _, _ in measured_numbers(notes)], ["1", "3", "5"])
 
+    def test_inline_code_spans_are_ignored(self):
+        notes = "root_flare `1.35x` and `0.65x` radius, took 2.5 s\n"
+        self.assertEqual([(n, u) for _, n, u, _ in measured_numbers(notes)], [("2.5", "s")])
+
     def test_a_longer_fence_is_not_closed_by_a_shorter_one(self):
         notes = "````\n2 s\n```\n3 s\n````\n4 s\n"
         self.assertEqual([n for _, n, _, _ in measured_numbers(notes)], ["4"])

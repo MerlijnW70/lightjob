@@ -481,7 +481,7 @@ class Lightjob:
                                 f"call job_gate(job=\"{job['id']}\", dir=<your clone>, full=true), then deliver")
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder) / "delivery"
-            judge.git(["format-patch", "--quiet", f"{job['commit']}..HEAD", "-o", str(out / "patches")], cwd=path)
+            judge.git(["format-patch", "--binary", "--quiet", f"{job['commit']}..HEAD", "-o", str(out / "patches")], cwd=path)
             write_atomic(out / "notes.md", notes.encode("utf-8"))
             write_atomic(out / "gate.log", self.gate_log(run))
             if evidence_path is not None:

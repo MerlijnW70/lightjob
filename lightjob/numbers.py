@@ -8,6 +8,7 @@ MEASURED = re.compile(
 NUMBER = re.compile(r"\d+(?:\.\d+)?")
 HEADING = re.compile(r"\s{0,3}#{1,6}(\s|$)")
 FENCE = re.compile(r"\s{0,3}(`{3,}|~{3,})")
+INLINE_CODE = re.compile(r"`[^`\n]+`")
 HEX_WORD = re.compile(r"\b[0-9a-f]{7,40}\b")
 
 
@@ -36,7 +37,7 @@ def measured_numbers(notes):
         if HEADING.match(line):
             continue
         seen = set()
-        for match in MEASURED.finditer(mask_commits(line)):
+        for match in MEASURED.finditer(mask_commits(INLINE_CODE.sub(" ", line))):
             key = (match.group(1), match.group(2))
             if key not in seen:
                 seen.add(key)
