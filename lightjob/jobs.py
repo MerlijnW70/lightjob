@@ -395,17 +395,20 @@ class Lightjob:
         warm = self.store.job_dir(str(job_id)) / "warm"
         if not warm.exists():
             return {"freed_bytes": 0}
-        size = sum(f.stat().st_size for f in warm.rglob("*") if f.is_file() and not f.is_symlink())
+        size = merging.tree_bytes(warm)
         failure = self.remove_tree(warm)
         if failure:
             return {"freed_bytes": 0, "cleanup": failure}
         return {"freed_bytes": size}
 
-    def prune(self, dry_run=False, clones=False):
+    def prune(self, dry_run=False, clones=False, budget=None):
         if not isinstance(dry_run, bool):
             raise LightjobError("dry_run must be true or false")
         if not isinstance(clones, bool):
             raise LightjobError("clones must be true or false")
+        if budget is not None and (isinstance(budget, bool) or not isinstance(budget, (int, float)) or not (budget > 0)):
+            raise LightjobError("budget must be a positive number")
+        started = time.monotonic()
         pruned = []
         errors = []
         seen_clones = set()
@@ -418,6 +421,7 @@ class Lightjob:
                     record = self.clone_record(job_id)
                     if record is not None:
                         seen_clones.add(os.path.normcase(str(Path(record["path"]).resolve())))
+        pending = []
         for job_id, job in loaded:
             state = self.state(job)
             if state not in ("paid", "closed") or (job.get("closed") or {}).get("paused"):
@@ -433,16 +437,21 @@ class Lightjob:
                         seen_clones.add(key)
                         targets.append(("clone", Path(info["path"])))
             for kind, target in targets:
-                if not target.is_dir():
+                if target.is_dir():
+                    pending.append((job_id, kind, target))
+        remaining = 0
+        for index, (job_id, kind, target) in enumerate(pending):
+            if budget is not None and time.monotonic() - started >= budget:
+                remaining = len(pending) - index
+                break
+            size = merging.tree_bytes(target)
+            if not dry_run:
+                failure = self.remove_tree(target)
+                if failure:
+                    errors.append({"job": job_id, "path": str(target), "error": failure})
                     continue
-                size = sum(f.stat().st_size for f in target.rglob("*") if f.is_file() and not f.is_symlink())
-                if not dry_run:
-                    failure = self.remove_tree(target)
-                    if failure:
-                        errors.append({"job": job_id, "path": str(target), "error": failure})
-                        continue
-                pruned.append({"job": job_id, "kind": kind, "path": str(target), "bytes": size})
-        return {
+            pruned.append({"job": job_id, "kind": kind, "path": str(target), "bytes": size})
+        result = {
             "dry_run": dry_run,
             "jobs": len({item["job"] for item in pruned}),
             "dirs": len(pruned),
@@ -450,6 +459,10 @@ class Lightjob:
             "pruned": pruned,
             "errors": errors,
         }
+        if remaining:
+            result["stopped"] = True
+            result["remaining"] = remaining
+        return result
 
     def _open_job(self, job_id):
         job = self.store.load_job(str(job_id))

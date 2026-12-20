@@ -2,6 +2,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 from . import judge
@@ -60,14 +61,49 @@ def conflict(repo, hit):
     return f"local changes in {repo} touch paths the patches change: {', '.join(hit)}; commit or stash them first"
 
 
+def long_path(path):
+    raw = str(path)
+    if os.name != "nt" or raw.startswith("\\\\?\\"):
+        return raw
+    resolved = str(Path(raw).resolve())
+    if resolved.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + resolved[2:]
+    return "\\\\?\\" + resolved
+
+
+def tree_bytes(path):
+    total = 0
+    stack = [long_path(path)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def _retry_remove(func, target, exc):
+    if not isinstance(exc, PermissionError):
+        raise exc
+    os.chmod(target, stat.S_IWUSR)
+    func(target)
+
+
 def remove_tree(path):
     try:
-        for root, dirs, files in os.walk(path):
-            for name in dirs + files:
-                target = os.path.join(root, name)
-                if not os.path.islink(target):
-                    os.chmod(target, stat.S_IMODE(os.lstat(target).st_mode) | stat.S_IWUSR)
-        shutil.rmtree(path)
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(long_path(path), onexc=_retry_remove)
+        else:
+            shutil.rmtree(long_path(path), onerror=lambda func, target, info: _retry_remove(func, target, info[1]))
     except OSError as exc:
         return f"cannot remove {path}: {exc}"
     return None

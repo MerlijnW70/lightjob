@@ -2,7 +2,9 @@ import argparse
 import base64
 import json
 import os
+import queue
 import sys
+import threading
 import traceback
 from pathlib import Path
 
@@ -272,6 +274,7 @@ TOOLS = [
 TOOL_NAMES = {tool["name"]: tool for tool in TOOLS}
 TAIL_LINES = 20
 WAIT_DEFAULT = 90
+PRUNE_BUDGET = 60
 TEXT_LIMIT = 120
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif"}
 
@@ -394,7 +397,7 @@ def call_tool(app, name, args):
     if name == "job_resume":
         return app.resume(args.get("job"), args.get("repo"))
     if name == "job_prune":
-        return app.prune(args.get("dry_run", False), args.get("clones", False))
+        return app.prune(args.get("dry_run", False), args.get("clones", False), budget=PRUNE_BUDGET)
     return app.status(args.get("job"))
 
 
@@ -536,18 +539,42 @@ def handle(app, message):
 
 
 def serve(app, stdin, stdout):
-    for raw in stdin:
-        if not raw.strip():
-            continue
-        try:
-            message = json.loads(raw)
-        except ValueError:
-            response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
-        else:
-            response = handle(app, message)
-        if response is not None:
-            stdout.write((dumps(response) + "\n").encode("utf-8"))
+    write_lock = threading.Lock()
+    work = queue.Queue()
+
+    def send(response):
+        if response is None:
+            return
+        data = (dumps(response) + "\n").encode("utf-8")
+        with write_lock:
+            stdout.write(data)
             stdout.flush()
+
+    def worker():
+        while True:
+            item = work.get()
+            if item is None:
+                return
+            send(handle(app, item))
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        for raw in stdin:
+            if not raw.strip():
+                continue
+            try:
+                message = json.loads(raw)
+            except ValueError:
+                send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+                continue
+            if isinstance(message, dict) and message.get("method") == "tools/call":
+                work.put(message)
+            else:
+                send(handle(app, message))
+    finally:
+        work.put(None)
+        thread.join()
 
 
 def state_dir(explicit, environ):

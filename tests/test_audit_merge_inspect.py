@@ -33,16 +33,15 @@ class RemoveTreeTests(unittest.TestCase):
                 result = merging.remove_tree(root)
             self.assertIsNone(result)
             self.assertFalse(root.exists())
-            self.assertTrue(any(Path(t) == item and (m & stat.S_IWUSR) for t, m in seen))
-            self.assertTrue(any(Path(t) == sub and (m & stat.S_IWUSR) for t, m in seen))
+            self.assertEqual(len(seen), 1)
+            self.assertTrue(seen[0][0].endswith("ro.txt") and seen[0][1] == stat.S_IWUSR)
 
-    def test_skips_chmod_for_symlinks(self):
+    def test_skips_chmod_for_writable_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "tree"
             root.mkdir()
             (root / "link").write_text("x", encoding="utf-8")
-            with mock.patch("lightjob.merging.os.path.islink", return_value=True), \
-                 mock.patch("lightjob.merging.os.chmod") as chmod_mock:
+            with mock.patch("lightjob.merging.os.chmod") as chmod_mock:
                 result = merging.remove_tree(root)
             self.assertIsNone(result)
             chmod_mock.assert_not_called()
@@ -51,26 +50,26 @@ class RemoveTreeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "tree"
             root.mkdir()
-            (root / "file.txt").write_text("x", encoding="utf-8")
-            with mock.patch("lightjob.merging.os.chmod", side_effect=PermissionError("denied chmod")):
-                result = merging.remove_tree(root)
-            self.assertEqual(result, f"cannot remove {root}: denied chmod")
+            item = root / "file.txt"
+            item.write_text("x", encoding="utf-8")
+            os.chmod(item, stat.S_IREAD)
+            try:
+                with mock.patch("lightjob.merging.os.chmod", side_effect=PermissionError("denied chmod")):
+                    result = merging.remove_tree(root)
+                self.assertEqual(result, f"cannot remove {root}: denied chmod")
+            finally:
+                os.chmod(item, stat.S_IWUSR)
 
-    def test_catches_lstat_permission_error(self):
+    def test_skips_upfront_os_walk(self):
+        with mock.patch("lightjob.merging.os.walk", side_effect=AssertionError("os.walk called")), \
+             mock.patch("lightjob.merging.shutil.rmtree") as rmtree_mock:
+            self.assertIsNone(merging.remove_tree("demo"))
+        rmtree_mock.assert_called_once()
+
+    def test_catches_rmtree_os_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "tree"
             root.mkdir()
-            (root / "file.txt").write_text("x", encoding="utf-8")
-            with mock.patch("lightjob.merging.os.lstat", side_effect=PermissionError("denied lstat")):
-                result = merging.remove_tree(root)
-            self.assertEqual(result, f"cannot remove {root}: denied lstat")
-
-    def test_catches_walk_and_rmtree_os_errors(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "tree"
-            root.mkdir()
-            with mock.patch("lightjob.merging.os.walk", side_effect=OSError("walk failed")):
-                self.assertEqual(merging.remove_tree(root), f"cannot remove {root}: walk failed")
             with mock.patch("lightjob.merging.shutil.rmtree", side_effect=OSError("busy")):
                 self.assertEqual(merging.remove_tree(root), f"cannot remove {root}: busy")
 
