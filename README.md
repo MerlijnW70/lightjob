@@ -129,6 +129,10 @@ A line of the `lightjob-gate` block that does not start with one of these option
 {"hooks": {"SessionStart": [{"matcher": "clear", "hooks": [{"type": "command", "command": "python -m lightjob --resume"}]}]}}
 ```
 
+## Spec loop skill
+
+`.agents/skills/lightjob-spec-loop/SKILL.md` bundles the 5-step spec-drafting and worker/judge workflow (repo scan, ambiguity questions, standing gate defaults, `job_lint` to `[]`, separated worker + independent judge). Copy it into `~/.gemini/config/skills/lightjob-spec-loop/` (or your agent's global skills folder) to use it across every repository.
+
 ## Running the tests
 
 ```
