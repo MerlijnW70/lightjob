@@ -34,6 +34,7 @@ BLOCK_FIELDS = ("body", "orelse", "finalbody")
 PYTHON_NAMES = re.compile(r"(python[0-9.]*|py)(\.exe)?", re.IGNORECASE)
 PYTEST_NAMES = re.compile(r"pytest(\.exe)?", re.IGNORECASE)
 NON_PYTHON_CODE = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".rs", ".go", ".c", ".h", ".cpp", ".java")
+SKIP_DIRS = {"__pycache__", "venv", "node_modules"}
 
 
 @dataclass
@@ -49,7 +50,9 @@ class Mutant:
     source: str
     sha256: str
 
-    def key(self):
+    def key(self, context=""):
+        if context:
+            return f"{self.sha256}:{self.line}:{self.operator}:{context}"
         return f"{self.sha256}:{self.line}:{self.operator}"
 
 
@@ -314,11 +317,18 @@ def unittest_args(commands):
     return None if found is None else found[1]
 
 
+def safe_is_file(path):
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def sibling_python(candidate):
     parent = candidate.parent
     for name in ("python.exe", "python", "python3"):
         sibling = parent / name
-        if sibling.is_file():
+        if safe_is_file(sibling):
             return str(sibling.resolve())
     return None
 
@@ -334,11 +344,11 @@ def resolve_python(exe, clone, env):
             if found:
                 return found
             return sys.executable
-        if candidate.is_file():
+        if safe_is_file(candidate):
             return str(candidate.resolve())
         if os.name == "nt" and not candidate.suffix:
             with_exe = candidate.with_suffix(".exe")
-            if with_exe.is_file():
+            if safe_is_file(with_exe):
                 return str(with_exe.resolve())
     elif is_pytest and "PATH" in env:
         found = shutil.which(exe, path=env["PATH"])
@@ -351,6 +361,13 @@ def resolve_python(exe, clone, env):
         if found:
             return found
     return sys.executable
+
+
+def read_outcome(path):
+    try:
+        return read_json(path)
+    except ValueError:
+        return None
 
 
 def run_harness(request, folder, name, cwd, env, timeout, log_path, python=None):
@@ -373,7 +390,7 @@ def run_harness(request, folder, name, cwd, env, timeout, log_path, python=None)
             proc.wait()
             code = None
             timed_out = True
-    outcome = read_json(out) if out.is_file() and not timed_out else None
+    outcome = read_outcome(out) if out.is_file() and not timed_out else None
     return {"exit_code": code, "timed_out": timed_out, "seconds": round(time.monotonic() - start, 3),
             "outcome": outcome, "log": str(log_path)}
 
@@ -390,7 +407,7 @@ def merge_coverage(outcomes, ids):
             for line, tests in lines.items():
                 hits.setdefault(path, {}).setdefault(line, set()).update(tests)
     seconds = {test["id"]: test["seconds"] for outcome in outcomes for test in outcome["tests"]}
-    return {"tracer": outcomes[0]["tracer"], "tests": [{"id": i, "seconds": seconds[i]} for i in ids],
+    return {"tracer": outcomes[0]["tracer"], "tests": [{"id": i, "seconds": seconds.get(i, 0.0)} for i in ids],
             "failed": list(dict.fromkeys(f for outcome in outcomes for f in outcome["failed"])),
             "hits": {path: {line: sorted(lines[line]) for line in sorted(lines, key=int)}
                      for path, lines in hits.items()}}
@@ -404,6 +421,8 @@ def parallel_cover(argv, targets, tracer, folder, clone, run_env, limit, log_roo
     if listed["outcome"] is None:
         return {**listed, "seconds": round(time.monotonic() - start, 3), "groups": 0}
     ids = listed["outcome"]["tests"]
+    if not ids:
+        return {**listed, "outcome": {"tracer": tracer, "tests": [], "failed": [], "hits": {}}, "groups": 0}
     groups = cover_groups(ids, os.cpu_count() or 1)
     left = limit - (time.monotonic() - start)
 
@@ -446,9 +465,47 @@ def test_limits(tests, coverage):
     return {t: 2 * seconds[t] + 1 for t in tests}
 
 
-def describe(mutant):
+def is_test_file(rel):
+    if not rel.endswith(".py"):
+        return False
+    parts = rel.split("/")
+    if "tests" in parts[:-1] or "test" in parts[:-1]:
+        return True
+    name = parts[-1]
+    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+
+
+def test_context(clone, runner, argv):
+    h = hashlib.sha256()
+    h.update(f"{runner}\0{json.dumps(list(argv))}\0".encode("utf-8"))
+    root = Path(clone)
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS)
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        prefix = "" if rel_dir == "." else f"{rel_dir}/"
+        for name in filenames:
+            rel = f"{prefix}{name}"
+            if is_test_file(rel):
+                found.append((rel, Path(dirpath) / name))
+    for rel, path in sorted(found):
+        h.update(f"{rel}\0".encode("utf-8") + path.read_bytes() + b"\0")
+    return h.hexdigest()
+
+
+def load_cache(cache_path):
+    if cache_path is None or not Path(cache_path).is_file():
+        return {}
+    try:
+        data = read_json(cache_path)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def describe(mutant, context=""):
     return {"file": mutant.file, "line": mutant.line, "operator": mutant.operator, "original": mutant.original,
-            "mutated": mutant.mutated, "key": mutant.key()}
+            "mutated": mutant.mutated, "key": mutant.key(context)}
 
 
 def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="auto"):
@@ -499,17 +556,18 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
     record["made"] = len(mutants)
     deadline = time.monotonic() + gate.mutants_budget
 
-    cache = read_json(cache_path) if cache_path is not None and Path(cache_path).is_file() else {}
+    cache = load_cache(cache_path)
+    context = test_context(clone, runner, argv)
     results = [None] * len(mutants)
     jobs = []
     for index, mutant in enumerate(mutants):
-        hit = cache.get(mutant.key())
+        hit = cache.get(mutant.key(context))
         if hit is not None:
-            results[index] = {**describe(mutant), **hit, "cached": True}
+            results[index] = {**describe(mutant, context), **hit, "cached": True}
             continue
         tests = selected_tests(mutant, clone, coverage)
         if not tests:
-            results[index] = {**describe(mutant), "verdict": "uncovered", "tests": 0, "cached": False}
+            results[index] = {**describe(mutant, context), "verdict": "uncovered", "tests": 0, "cached": False}
             continue
         jobs.append((index, mutant, tests))
 
@@ -517,7 +575,7 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
         index, mutant, tests = job
         room = deadline - time.monotonic()
         if room <= 0:
-            return index, {**describe(mutant), "verdict": "not_run", "reason": "budget", "cached": False}
+            return index, {**describe(mutant, context), "verdict": "not_run", "reason": "budget", "cached": False}
         source = folder / f"mutant-{index + 1}.py"
         source.write_text(mutant.source, encoding="utf-8", newline="")
         limit = time_limit(tests, coverage)
@@ -525,7 +583,7 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
                            "source": str(source), "limits": test_limits(tests, coverage), "runner": runner}, folder,
                           f"mutant-{index + 1}", clone, run_env, min(limit, room),
                           Path(log_root) / "mutants" / f"{index + 1}.log", python=python_exe)
-        entry = {**describe(mutant), "tests": len(tests), "limit": round(limit, 3), "seconds": ran["seconds"],
+        entry = {**describe(mutant, context), "tests": len(tests), "limit": round(limit, 3), "seconds": ran["seconds"],
                  "cached": False}
         if ran["timed_out"] and room < limit:
             entry.update(verdict="not_run", reason="budget")

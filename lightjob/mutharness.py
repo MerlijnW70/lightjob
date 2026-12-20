@@ -3,11 +3,44 @@ import importlib.machinery
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
 
 IMPORT = "<import>"
+PYTEST_VALUE_FLAGS = {
+    "-c", "-o", "-k", "-m", "-p", "-W", "-r", "-n",
+    "--rootdir", "--confcutdir", "--basetemp", "--import-mode", "--override-ini",
+    "--ignore", "--ignore-glob", "--deselect", "--tb", "--maxfail", "--durations",
+    "--durations-min", "--junitxml", "--junit-prefix", "--capture", "--color",
+    "--show-capture", "--pythonwarnings", "--assert", "--log-level", "--log-cli-level",
+    "--log-file", "--lfnf", "--last-failed-no-failures",
+}
+
+
+def write_json_atomic(path, payload):
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    os.replace(tmp, path)
+
+
+def pytest_option_args(argv):
+    options = []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            break
+        if token.startswith("-"):
+            options.append(token)
+            if token in PYTEST_VALUE_FLAGS and index + 1 < len(argv):
+                index += 1
+                options.append(argv[index])
+        index += 1
+    return options
 
 
 def norm(path):
@@ -210,9 +243,8 @@ class WatchedResult(unittest.TestResult):
                 current = self.current
                 over = current is not None and time.perf_counter() - self.started > self.limits.get(current, 1e9)
             if over:
-                with open(self.out, "w", encoding="utf-8") as handle:
-                    json.dump({"ran": self.testsRun, "failures": [], "missing": [], "killed": True,
-                               "timeout": current}, handle)
+                write_json_atomic(self.out, {"ran": self.testsRun, "failures": [], "missing": [], "killed": True,
+                                             "timeout": current})
                 os._exit(3)
 
 
@@ -277,7 +309,7 @@ def pytest_cover(request):
             if report.failed and report.nodeid not in failed:
                 failed.append(report.nodeid)
 
-    args = request["tests"] if "tests" in request else request["argv"]
+    args = [*pytest_option_args(request.get("argv", [])), *request["tests"]] if "tests" in request else request["argv"]
     code = int(pytest.main(["-q", "--no-header", "-p", "no:cacheprovider", *args], plugins=[CoverPlugin()]))
     sys.settrace(None)
     threading.settrace(None)
@@ -313,8 +345,7 @@ def pytest_run(request):
                 over = current is not None and time.perf_counter() - state["started"] > limits.get(current, 1e9)
                 ran = state["ran"]
             if over:
-                with open(out, "w", encoding="utf-8") as handle:
-                    json.dump({"ran": ran, "failures": [], "missing": [], "killed": True, "timeout": current}, handle)
+                write_json_atomic(out, {"ran": ran, "failures": [], "missing": [], "killed": True, "timeout": current})
                 os._exit(3)
 
     class RunPlugin:
@@ -333,7 +364,8 @@ def pytest_run(request):
                 failures.append(report.nodeid)
 
     threading.Thread(target=watch, daemon=True).start()
-    code = int(pytest.main(["-x", "-q", "--no-header", "-p", "no:cacheprovider", *request["tests"]],
+    opts = pytest_option_args(request.get("argv", []))
+    code = int(pytest.main(["-x", "-q", "--no-header", "-p", "no:cacheprovider", *opts, *request["tests"]],
                            plugins=[RunPlugin()]))
     killed = bool(failures) or code != 0
     return {"ran": state["ran"], "failures": failures, "missing": [], "killed": killed}
@@ -349,8 +381,7 @@ def main(argv):
     else:
         handlers = {"cover": cover, "list": listing, "run": run}
     outcome = handlers.get(request["mode"], handlers["run"])(request)
-    with open(request["out"], "w", encoding="utf-8") as handle:
-        json.dump(outcome, handle)
+    write_json_atomic(request["out"], outcome)
     if request["mode"] != "run":
         return 0
     return 1 if outcome["killed"] else 0

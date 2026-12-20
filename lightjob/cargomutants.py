@@ -153,6 +153,16 @@ def mutant_entry(mutant, summary):
     return entry
 
 
+def load_cache(cache_path):
+    if cache_path is None or not Path(cache_path).is_file():
+        return {}
+    try:
+        data = read_json(cache_path)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def cargo_check(clone, diff, gate, env, work, log_root, cache_path=None):
     start = time.monotonic()
     record = {"passed": True, "n": "cargo", "made": 0, "killed": 0, "survived": 0, "unviable": 0, "other": 0,
@@ -176,7 +186,7 @@ def cargo_check(clone, diff, gate, env, work, log_root, cache_path=None):
         return finish(f"cargo-mutants is not installed; install it with `{INSTALL}`")
     record["version"] = version
 
-    cache = read_json(cache_path) if cache_path is not None and Path(cache_path).is_file() else {}
+    cache = load_cache(cache_path)
     ctx = context_sha(clone, version, gate.mutants_args) if cache_path is not None else None
     sections = diff_sections(diff)
     cached_entries = []
