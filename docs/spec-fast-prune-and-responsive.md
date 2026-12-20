@@ -7,7 +7,7 @@ Why: `merging.remove_tree` walks every file calling `os.lstat` and `os.chmod` be
 R1: In `lightjob/merging.py`, add `long_path(path)` (on `os.name == "nt"`, converts resolved absolute paths to `\\?\` or `\\?\UNC\` extended-length paths unless already prefixed; unchanged on POSIX) and `tree_bytes(path)` (iterative `os.scandir` summing `entry.stat(follow_symlinks=False).st_size` for regular non-symlink files, catching `OSError` on unreadable entries). Rewrite `remove_tree(path)` to call `shutil.rmtree` on `long_path(path)` with an error callback (`onexc` on Python >= 3.12, `onerror` on Python 3.11) that runs `os.chmod(target, stat.S_IWUSR)` and retries `func(target)` only when `PermissionError` occurs, removing the upfront `os.walk` pass while still returning `f"cannot remove {path}: {exc}"` on `OSError`.
 R2: In `lightjob/jobs.py`, replace `rglob("*")` size loops in `_free_warm` and `prune` with `merging.tree_bytes`. Add optional `budget=None` to `Lightjob.prune(dry_run=False, clones=False, budget=None)` (must be `None` or a positive number, else raise `LightjobError`). When `budget is not None` and elapsed monotonic time reaches `budget` before all eligible target directories are processed, stop early and include `"stopped": True` and `"remaining": <count of unprocessed eligible target dirs>` in the result; omit `"stopped"` and `"remaining"` when all targets finish.
 R3: In `lightjob/server.py`, define `PRUNE_BUDGET = 60` and pass `budget=PRUNE_BUDGET` from `call_tool` when invoking `job_prune` (CLI `prune_text` keeps `budget=None`). In `serve(app, stdin, stdout)`, protect `stdout` writes with a `threading.Lock` and dispatch `tools/call` messages sequentially on a dedicated FIFO worker thread so `ping`, `tools/list`, and `initialize` respond immediately without waiting behind slow `tools/call` runs; wait for the worker thread to drain all queued requests before `serve` returns on EOF.
-R4: Add `tests/test_fast_prune.py` verifying R1 through R3 and E1 through E4 without adding unnecessary subprocess overhead.
+R4: Add `tests/test_fast_prune.py` verifying R1 through R3 and E1 through E4 without adding unnecessary subprocess overhead, and update `RemoveTreeTests` in `tests/test_audit_merge_inspect.py` to match the lazy `onexc`/`onerror` `chmod` behavior (no upfront `os.walk`/`lstat`/`chmod` on writable files).
 
 ## Edge cases
 
@@ -28,6 +28,7 @@ lightjob/server.py#serve
 lightjob/merging.py
 lightjob/jobs.py
 lightjob/server.py
+tests/test_audit_merge_inspect.py
 tests/test_fast_prune.py
 ```
 
