@@ -8,6 +8,11 @@ DIFF_LIMIT = 64 * 1024
 SIGNATURE = re.compile(r"\n-- \n[^\n]*\n\n?\Z")
 HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 DIFF_LINE = re.compile(r"^diff --git a/(.+) b/(.+)$")
+QUOTED_DEST = re.compile(r'^diff --git (?:a/.+|"(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")$')
+QUOTED_SRC = re.compile(r'^diff --git "(?:[^"\\]|\\.)*" b/(.+)$')
+C_ESCAPE = re.compile(rb'\\([0-7]{3}|[abfnrtv\\"])')
+C_ESCAPES = {b"a": b"\a", b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r", b"t": b"\t", b"v": b"\v",
+             b"\\": b"\\", b'"': b'"'}
 
 
 def latest_report(store, job):
@@ -36,14 +41,52 @@ def inspect_item(store, job, item_id):
     return answer
 
 
+def unquote_path(token):
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        raw = C_ESCAPE.sub(lambda m: bytes([int(m.group(1), 8)]) if m.group(1)[:1] in b"01234567"
+                           else C_ESCAPES[m.group(1)], token[1:-1].encode("utf-8"))
+        return raw.decode("utf-8", errors="replace")
+    return token
+
+
+def strip_side(token, prefix):
+    path = unquote_path(token)
+    return path[len(prefix):] if path.startswith(prefix) else ""
+
+
+def section_path(part):
+    lines = part.split("\n")
+    first = lines[0]
+    quoted = QUOTED_DEST.match(first)
+    if quoted:
+        path = strip_side(quoted.group(1), "b/")
+        if path:
+            return path
+    elif (src_quoted := QUOTED_SRC.match(first)):
+        return src_quoted.group(1)
+    elif first.count(" b/") == 1 and (match := DIFF_LINE.match(first)):
+        return match.group(2)
+    fallback = ""
+    for line in lines[1:]:
+        if line.startswith("@@"):
+            break
+        if line.startswith("+++ "):
+            path = strip_side(line[4:].rstrip("\t"), "b/")
+            if path:
+                return path
+        elif line.startswith("--- "):
+            fallback = strip_side(line[4:].rstrip("\t"), "a/")
+    return fallback
+
+
 def split_sections(text):
     text = SIGNATURE.sub("\n", text, count=1)
     parts = re.split(r"(?m)^(?=diff --git )", text)
     sections = []
     for part in parts[1:]:
-        first = part.split("\n", 1)[0]
-        match = DIFF_LINE.match(first)
-        sections.append((match.group(2), part))
+        path = section_path(part)
+        if path:
+            sections.append((path, part))
     return sections
 
 

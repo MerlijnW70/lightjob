@@ -61,12 +61,12 @@ def conflict(repo, hit):
 
 
 def remove_tree(path):
-    for root, dirs, files in os.walk(path):
-        for name in dirs + files:
-            target = os.path.join(root, name)
-            if not os.path.islink(target):
-                os.chmod(target, stat.S_IMODE(os.lstat(target).st_mode) | stat.S_IWUSR)
     try:
+        for root, dirs, files in os.walk(path):
+            for name in dirs + files:
+                target = os.path.join(root, name)
+                if not os.path.islink(target):
+                    os.chmod(target, stat.S_IMODE(os.lstat(target).st_mode) | stat.S_IWUSR)
         shutil.rmtree(path)
     except OSError as exc:
         return f"cannot remove {path}: {exc}"
@@ -85,6 +85,8 @@ def apply_patches(cwd, identity, patches, undo):
 
 def restore(repo, head, touched):
     run_git(["am", "--abort"], repo)
+    if not touched:
+        return
     listed = read(["ls-tree", "-r", "-z", "--name-only", head, "--", *touched], repo).split("\0")
     tracked = [path for path in listed if path]
     if tracked:
@@ -164,7 +166,10 @@ def apply_to_repo(repo, tree, touched, patches, record):
         return f"git am in {repo} failed: {output(am)}; the repository was restored"
     new_head, applied = read(["rev-parse", "HEAD", "HEAD^{tree}"], repo).splitlines()
     if applied != tree:
-        run_git(["reset", "--quiet", "--keep", head], repo)
+        reset = run_git(["reset", "--quiet", "--keep", head], repo)
+        if reset.returncode != 0:
+            return (f"the tree of {repo} HEAD {applied} differs from the tested tree {tree}; "
+                    f"git reset --keep {head} failed: {output(reset)}")
         return f"the tree of {repo} HEAD {applied} differs from the tested tree {tree}; the apply was undone"
     record["head"] = new_head
     record["merged"] = True
