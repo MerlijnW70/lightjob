@@ -6,7 +6,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from . import __version__
+from . import __version__, judge
 from .jobs import JudgingExists, Lightjob, cut
 from .store import LightjobError
 
@@ -334,9 +334,16 @@ def evidence_images(value):
     images = []
     for item in value.get("evidence", []):
         kind = IMAGE_TYPES.get(Path(item["file"]).suffix.lower())
-        if kind is not None:
-            data = base64.b64encode(Path(item["path"]).read_bytes()).decode("ascii")
-            images.append({"type": "image", "data": data, "mimeType": kind})
+        if kind is None:
+            continue
+        path = Path(item["path"])
+        if not path.is_file():
+            continue
+        size = path.stat().st_size
+        if size == 0 or size > judge.EVIDENCE_LIMIT:
+            continue
+        data = base64.b64encode(path.read_bytes()).decode("ascii")
+        images.append({"type": "image", "data": data, "mimeType": kind})
     return images
 
 
@@ -501,7 +508,11 @@ def handle(app, message):
     if "id" not in message:
         return None
     method = message["method"]
-    params = message.get("params") or {}
+    raw_params = message.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return {"jsonrpc": "2.0", "id": message["id"],
+                "error": {"code": -32602, "message": "invalid params"}}
+    params = raw_params or {}
     if method == "initialize":
         asked = params.get("protocolVersion")
         result = {

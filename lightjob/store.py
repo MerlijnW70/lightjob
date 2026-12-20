@@ -4,9 +4,12 @@ import os
 import re
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 REPLACE_SECONDS = 2.0
+LOCK_STALE_SECONDS = 60
+LOCK_TIMEOUT_SECONDS = 30.0
 
 
 class LightjobError(Exception):
@@ -110,3 +113,35 @@ class Store:
 
     def save_ledger(self, ledger):
         write_json(self.ledger_path, ledger)
+
+    @contextmanager
+    def lock(self, name="state", timeout=LOCK_TIMEOUT_SECONDS, stale=LOCK_STALE_SECONDS):
+        self.root.mkdir(parents=True, exist_ok=True)
+        path = self.root / f".{name}.lock"
+        deadline = time.monotonic() + timeout
+        delay = 0.01
+        while True:
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.close(fd)
+                break
+            except FileExistsError:
+                try:
+                    age = time.time() - path.stat().st_mtime
+                except FileNotFoundError:
+                    continue
+                if age > stale:
+                    try:
+                        path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    continue
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise LightjobError(f"timed out waiting for lock {path}") from None
+                time.sleep(min(delay, left))
+                delay = min(delay * 2, 0.2)
+        try:
+            yield
+        finally:
+            path.unlink(missing_ok=True)

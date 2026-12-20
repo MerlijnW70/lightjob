@@ -384,6 +384,7 @@ def parse_evidence(text):
         if fault:
             raise LightjobError(f"the ```lightjob-evidence line {line!r} {fault}: its path must stay inside the "
                                 "delivery's evidence/ directory")
+        path = path.replace("\\", "/")
         if path in [item["file"] for item in items]:
             raise LightjobError(f"the ```lightjob-evidence line {line!r} lists {path} twice")
         items.append({"file": path, "text": what})
@@ -490,14 +491,30 @@ def added_lines(diff):
             yield path, line_no, text
 
 
+HUNK_HEADER = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
 def diff_stats(diff):
     added = 0
     removed = 0
+    old_left = 0
+    new_left = 0
     for line in diff.splitlines():
-        if line.startswith("+") and not line.startswith("+++ "):
-            added += 1
-        elif line.startswith("-") and not line.startswith("--- "):
-            removed += 1
+        if old_left > 0 or new_left > 0:
+            if line.startswith("+"):
+                added += 1
+                new_left -= 1
+            elif line.startswith("-"):
+                removed += 1
+                old_left -= 1
+            elif line.startswith(" "):
+                old_left -= 1
+                new_left -= 1
+        elif line.startswith("@@ "):
+            match = HUNK_HEADER.match(line)
+            if match:
+                old_left = 1 if match.group(1) is None else int(match.group(1))
+                new_left = 1 if match.group(2) is None else int(match.group(2))
     return {"added": added, "removed": removed, "total": added + removed}
 
 
@@ -631,7 +648,10 @@ def kill_tree(proc):
             **no_window(),
         )
     else:
-        os.killpg(proc.pid, signal.SIGKILL)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def run_gate_command(command, cwd, timeout, log_path, env=None):
@@ -685,9 +705,18 @@ def repeat_check(command, cwd, timeout, n, load, log_root, env, started=None):
             runs.append(run_gate_command(command, cwd, min(timeout, left), log_root / f"repeat-{index + 1}.log", env))
     finally:
         for proc in started:
-            proc.kill()
-            proc.wait()
-            proc.stdin.close()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait()
+            except OSError:
+                pass
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
     failed = [number for number, run in enumerate(runs, start=1) if run["exit_code"] != 0]
     check = {"passed": not failed and len(runs) == n, "n": n, "load": load, "runs": len(runs), "failed": failed,
              "seconds": [run["seconds"] for run in runs], "command": command}
@@ -874,7 +903,9 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root, mut
         hits = shortcut_hits(diff)
         if not gate.comments_allowed:
             comments = comment_hits(diff)
-        if gate.mutants == "cargo":
+        if gate.mutants is not None and (not checks["scope"]["passed"] or not checks["gate"]["passed"]):
+            checks["mutants"] = {"passed": True, "skipped": "scope or gate failed", "n": gate.mutants, "made": 0}
+        elif gate.mutants == "cargo":
             checks["mutants"], mutant_items = cargomutants.cargo_check(clone, diff, gate, env, work, log_root,
                                                                        cache_path=mutant_cache)
         elif gate.mutants is not None:

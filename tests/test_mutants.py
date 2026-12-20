@@ -290,8 +290,8 @@ class MutantJobTests(MutantJobCase):
         self.assertEqual(len(cache), 6)
 
     def test_no_added_python_line_gives_made_zero(self):
-        report = self.judged({"src/data.txt": "text\n", "tests/test_app.py": APP_TESTS.replace(
-            "from src.app import answer, smaller", "answer = smaller = None")})
+        report = self.judged({"src/data.txt": "text\n", "tests/test_app.py": (
+            "import unittest\n\n\nclass AppTests(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n")})
         check = report["checks"]["mutants"]
         self.assertEqual(check["made"], 0)
         self.assertNotIn("skipped", check)
@@ -301,10 +301,18 @@ class MutantJobTests(MutantJobCase):
         report = self.judged({"src/app.py": APP.replace("return 42", "return 41"), "tests/test_app.py": APP_TESTS})
         self.assertFalse(report["checks"]["gate"]["passed"])
         check = report["checks"]["mutants"]
-        self.assertEqual(check["skipped"], "baseline failing")
-        self.assertEqual(check["coverage"]["failed"], ["test_app.AppTests.test_answer"])
-        self.assertEqual(check["killed"] + check["survived"] + check["uncovered"], 0)
+        self.assertEqual(check, {"passed": True, "skipped": "scope or gate failed", "n": 10, "made": 0})
         self.assertEqual([i for i in report["open_items"] if i["kind"] == "mutant"], [])
+
+        diff = "\n".join(["+++ b/src/app.py", "@@ -1,2 +1,2 @@", " def answer():", "+    return 41"])
+        direct, items = mutants.mutation_check(
+            Path(report["clone"]["path"]), diff, parse_spec(self.spec_text()), {},
+            self.base / "direct_work", self.base / "direct_logs", None,
+        )
+        self.assertEqual(direct["skipped"], "baseline failing")
+        self.assertEqual(direct["coverage"]["failed"], ["test_app.AppTests.test_answer"])
+        self.assertEqual(direct["killed"] + direct["survived"] + direct["uncovered"], 0)
+        self.assertEqual(items, [])
 
     def test_a_mutant_that_hangs_is_killed_by_timeout(self):
         report = self.judged({"src/app.py": LOOP_APP, "tests/test_app.py": LOOP_TESTS})

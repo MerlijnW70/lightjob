@@ -84,6 +84,14 @@ def _text(value, name):
     return value.strip()
 
 
+def _reject_symlinks(root, label):
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in (*dirnames, *filenames):
+            entry = Path(dirpath) / name
+            if entry.is_symlink():
+                raise LightjobError(f"{label} {root} contains a symlink: {entry.relative_to(root).as_posix()}")
+
+
 class JudgingExists(LightjobError):
     pass
 
@@ -136,23 +144,24 @@ class Lightjob:
         version = self.check_spec(repo_path, commit, spec)
         warnings = self.warnings(repo_path, version)
 
-        job_id = self.store.new_job_id()
-        job = {
-            "id": job_id,
-            "title": title,
-            "bounty": bounty,
-            "repo": str(repo_path),
-            "commit": version["commit"],
-            "spec": {key: version[key] for key in SPEC_KEYS},
-            "versions": [version],
-            "created": version["pinned"],
-            "deliveries": [],
-            "verdicts": [],
-            "payment": None,
-        }
-        if checked_holdout is not None:
-            job["holdout"] = checked_holdout
-        self.store.save_job(job)
+        with self.store.lock():
+            job_id = self.store.new_job_id()
+            job = {
+                "id": job_id,
+                "title": title,
+                "bounty": bounty,
+                "repo": str(repo_path),
+                "commit": version["commit"],
+                "spec": {key: version[key] for key in SPEC_KEYS},
+                "versions": [version],
+                "created": version["pinned"],
+                "deliveries": [],
+                "verdicts": [],
+                "payment": None,
+            }
+            if checked_holdout is not None:
+                job["holdout"] = checked_holdout
+            self.store.save_job(job)
         answer = {**self.summary(job), "warnings": warnings, "clear_safe": True}
         draft = self.draft_path(repo_path, version["rel"])
         try:
@@ -400,8 +409,16 @@ class Lightjob:
         pruned = []
         errors = []
         seen_clones = set()
-        for job_id in self.store.job_ids():
-            job = self.store.load_job(job_id)
+        loaded = [(job_id, self.store.load_job(job_id)) for job_id in self.store.job_ids()]
+        if clones:
+            for job_id, job in loaded:
+                state = self.state(job)
+                paused = (job.get("closed") or {}).get("paused")
+                if state not in ("paid", "closed") or paused or (state == "paid" and job.get("merge_due", False)):
+                    record = self.clone_record(job_id)
+                    if record is not None:
+                        seen_clones.add(os.path.normcase(str(Path(record["path"]).resolve())))
+        for job_id, job in loaded:
             state = self.state(job)
             if state not in ("paid", "closed") or (job.get("closed") or {}).get("paused"):
                 continue
@@ -475,6 +492,7 @@ class Lightjob:
             evidence_path = Path(_text(evidence, "evidence")).resolve()
             if not evidence_path.is_dir():
                 raise LightjobError(f"evidence {evidence_path} is not a directory")
+            _reject_symlinks(evidence_path, "evidence")
         run = self.gate_run(job["id"], path, head)
         if run is None:
             raise LightjobError(f"no job_gate with full=true ran on clone {path} at its HEAD {head}; "
@@ -531,6 +549,7 @@ class Lightjob:
         source = Path(_text(directory, "dir")).resolve()
         if not source.is_dir():
             raise LightjobError(f"dir {source} is not a directory; give the delivery directory")
+        _reject_symlinks(source, "dir")
         if not sorted((source / "patches").glob("*.patch")):
             raise LightjobError(f"{source} has no patches/*.patch; write them with git format-patch <base>..HEAD")
         if not (source / "notes.md").is_file():
@@ -644,7 +663,7 @@ class Lightjob:
         state, status = self._judging(job, n)
         if state != "running":
             return None
-        return {"delivery": n, "seconds": round(time.time() - status["started"], 1)}
+        return {"delivery": n, "seconds": round(time.time() - status.get("started", 0), 1)}
 
     def _not_judging(self, job):
         running = self.judging(job)
@@ -677,16 +696,16 @@ class Lightjob:
             raise JudgingExists(f"delivery {n} of job {job['id']} is already being judged; "
                                 "call job_judge to wait for its report") from None
         started = time.time()
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(json.dumps({"started": started}).encode("utf-8"))
         command = [sys.executable, "-m", "lightjob", "--dir", str(self.store.root), "--judge-one", job["id"], str(n)]
         try:
             with open(path.with_suffix(".log"), "wb") as log:
                 proc = self._spawn(command, log)
         except BaseException:
-            os.close(fd)
-            path.unlink()
+            path.unlink(missing_ok=True)
             raise
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(json.dumps({"started": started, "pid": proc.pid}).encode("utf-8"))
+        update_status(path, pid=proc.pid)
         self.children[(job["id"], n)] = proc
         return {"job": job["id"], "delivery": n, "pid": proc.pid, "started": started}
 
@@ -711,7 +730,7 @@ class Lightjob:
                 return self._failed(job["id"], n, status)
             if time.monotonic() >= deadline:
                 return {"job": job["id"], "delivery": n, "state": "judging",
-                        "seconds": round(time.time() - status["started"], 1)}
+                        "seconds": round(time.time() - status.get("started", 0), 1)}
             time.sleep(POLL_SECONDS)
 
     def _judged(self, job_id, n):
@@ -785,7 +804,7 @@ class Lightjob:
                                     "job_answer first")
             if report is None or report["delivery_sha256"] != delivery["sha256"]:
                 raise LightjobError(f"no judge report for delivery {n}; call job_judge first")
-            failed = [name for name in ("apply", "scope", "gate", "repeat", "evidence", "holdout")
+            failed = [name for name in ("apply", "scope", "gate", "repeat", "evidence", "holdout", "diff", "mutants")
                       if name in report["checks"] and not report["checks"][name]["passed"]]
             if failed:
                 raise LightjobError(f"a pass is refused: the {', '.join(failed)} check(s) failed; record a fail instead")
@@ -854,24 +873,25 @@ class Lightjob:
 
 
     def pay(self, job_id):
-        job = self._open_job(job_id)
-        self._not_judging(job)
-        if job["payment"] is not None:
-            raise LightjobError(f"job {job['id']} is already paid: {job['payment']}")
-        delivery = self._latest_delivery(job)
-        if not self._passing(job, delivery):
-            raise LightjobError(
-                f"job {job['id']} has no passing verdict for its latest delivery {delivery['n']} "
-                f"({delivery['sha256']}); judge it and record a pass first"
-            )
-        payment = {"job": job["id"], "title": job["title"], "amount": job["bounty"],
-                   "delivery": delivery["n"], "delivery_sha256": delivery["sha256"], "paid": now()}
-        ledger = self.store.load_ledger()
-        ledger["payments"].append(payment)
-        self.store.save_ledger(ledger)
-        job["payment"] = payment
-        job["merge_due"] = not any(m["merged"] for m in job.get("merges", []))
-        self.store.save_job(job)
+        with self.store.lock():
+            job = self._open_job(job_id)
+            self._not_judging(job)
+            if job["payment"] is not None:
+                raise LightjobError(f"job {job['id']} is already paid: {job['payment']}")
+            delivery = self._latest_delivery(job)
+            if not self._passing(job, delivery):
+                raise LightjobError(
+                    f"job {job['id']} has no passing verdict for its latest delivery {delivery['n']} "
+                    f"({delivery['sha256']}); judge it and record a pass first"
+                )
+            payment = {"job": job["id"], "title": job["title"], "amount": job["bounty"],
+                       "delivery": delivery["n"], "delivery_sha256": delivery["sha256"], "paid": now()}
+            ledger = self.store.load_ledger()
+            ledger["payments"].append(payment)
+            self.store.save_ledger(ledger)
+            job["payment"] = payment
+            job["merge_due"] = not any(m["merged"] for m in job.get("merges", []))
+            self.store.save_job(job)
         return {**payment, **self._free_warm(job["id"])}
 
 
@@ -1080,9 +1100,12 @@ class Lightjob:
         return rows, results
 
     def _gate_folder(self, job_id):
-        root = self.store.job_dir(job_id) / "gates"
-        names = [int(p.name) for p in root.iterdir() if p.name.isdigit()] if root.is_dir() else []
-        return root / str(1 + max(names, default=0))
+        with self.store.lock():
+            root = self.store.job_dir(job_id) / "gates"
+            names = [int(p.name) for p in root.iterdir() if p.name.isdigit()] if root.is_dir() else []
+            folder = root / str(1 + max(names, default=0))
+            folder.mkdir(parents=True, exist_ok=True)
+            return folder
 
     @staticmethod
     def _clone(job, directory, name):
@@ -1197,7 +1220,7 @@ class Lightjob:
         n = job["deliveries"][-1]["n"]
         outcome, status = self._judging(job, n)
         if outcome == "running":
-            return {"delivery": n, "seconds": round(time.time() - status["started"], 1)}
+            return {"delivery": n, "seconds": round(time.time() - status.get("started", 0), 1)}
         if outcome == "failed":
             return {"delivery": n, "failed": True}
         return None
@@ -1274,7 +1297,7 @@ class Lightjob:
             return step("job_answer", "poster", f"questions {', '.join(open_ids)} wait for an answer")
         outcome = None if n is None else self._judging(job, n)
         if outcome is not None and outcome[0] == "running":
-            seconds = round(time.time() - outcome[1]["started"], 1)
+            seconds = round(time.time() - outcome[1].get("started", 0), 1)
             return step("job_judge", "poster", f"delivery {n} is being judged, for {seconds} s")
         if outcome is not None and outcome[0] == "failed":
             return step("job_judge", "poster",

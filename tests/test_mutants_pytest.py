@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from lightjob import mutants
+from lightjob.judge import parse_spec
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_mutants import APP, LOOP_APP, MutantJobCase, mutant_spec
 
@@ -96,9 +97,16 @@ class PytestMutantJobTests(MutantJobCase):
     def test_pytest_failing_baseline_skips(self):
         report = self.judged({"src/app.py": APP.replace("return 42", "return 41"), "tests/test_app.py": PYTEST_APP_TESTS})
         self.assertFalse(report["checks"]["gate"]["passed"])
-        check = report["checks"]["mutants"]
-        self.assertEqual(check["skipped"], "baseline failing")
-        self.assertEqual(check["coverage"]["failed"], ["tests/test_app.py::test_answer"])
+        self.assertEqual(report["checks"]["mutants"],
+                         {"passed": True, "skipped": "scope or gate failed", "n": 10, "made": 0})
+        diff = "\n".join(["+++ b/src/app.py", "@@ -1,2 +1,2 @@", " def answer():", "+    return 41"])
+        direct, items = mutants.mutation_check(
+            Path(report["clone"]["path"]), diff, parse_spec(self.spec_text()), {},
+            self.base / "direct_work", self.base / "direct_logs", None,
+        )
+        self.assertEqual(direct["skipped"], "baseline failing")
+        self.assertEqual(direct["coverage"]["failed"], ["tests/test_app.py::test_answer"])
+        self.assertEqual(items, [])
 
     def test_pytest_hanging_mutant_is_killed_by_timeout(self):
         report = self.judged({"src/app.py": LOOP_APP, "tests/test_app.py": PYTEST_LOOP_TESTS})
