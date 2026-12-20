@@ -115,7 +115,7 @@ class Tree:
             for path in wanted:
                 data = blobs.get(path, b"\0")
                 binary = b"\0" in data[:BINARY_PROBE]
-                self.cache[path] = None if binary else data.decode("utf-8", "replace").replace("\r\n", "\n")
+                self.cache[path] = None if binary else data.decode("utf-8-sig", "replace").replace("\r\n", "\n")
         return {path: self.cache[path] for path in paths if self.cache.get(path) is not None}
 
     def close(self):
@@ -659,7 +659,7 @@ def size_warnings(tree, rows, scope, gate):
 
 
 def warnings(tree, rel, data):
-    text = data.decode("utf-8", "replace").replace("\r\n", "\n")
+    text = data.decode("utf-8-sig", "replace").replace("\r\n", "\n")
     rows = spec_rows(text)
     found = []
     if tree.read([rel]).get(rel) != text:

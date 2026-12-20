@@ -168,7 +168,7 @@ def deletions(node, lines):
 
 def file_mutants(path, data, wanted):
     try:
-        text = data.decode("utf-8")
+        text = data.decode("utf-8-sig")
         tree = ast.parse(text, filename=path)
     except (UnicodeDecodeError, SyntaxError, ValueError):
         return []

@@ -78,7 +78,7 @@ def resolve(repo, commit, ref):
     shown = judge.git(["show", f"{commit}:{path}"], cwd=repo, check=False)
     if shown.returncode != 0:
         raise LightjobError(f"the context line {ref!r} names {path}, which is not in commit {commit}")
-    lines = shown.stdout.splitlines()
+    lines = shown.stdout.removeprefix("\ufeff").splitlines()
     if named is not None:
         start, end = definition(lines, path, named.group("name"), ref)
     else:
