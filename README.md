@@ -13,6 +13,8 @@ lightjob is a minimal MCP server that turns a written spec into a job. A coding 
 7. `job_pay` writes the payment to the ledger once the delivery has passed.
 8. `job_merge` applies the passed patches to the repository after the merge commands pass.
 
+`.agents/skills/lightjob-spec-loop/SKILL.md` bundles a reusable 5-step agent skill for this loop (repo scan, ambiguity questions, standing gate defaults, `job_lint` to `[]`, separated worker and independent judge); copy it to your agent's global skills folder (e.g. `~/.gemini/config/skills/lightjob-spec-loop/`) to use it across repositories.
+
 ## Installing and connecting
 
 lightjob needs Python 3.11 or newer and uses only the standard library.
@@ -128,10 +130,6 @@ A line of the `lightjob-gate` block that does not start with one of these option
 ```
 {"hooks": {"SessionStart": [{"matcher": "clear", "hooks": [{"type": "command", "command": "python -m lightjob --resume"}]}]}}
 ```
-
-## Spec loop skill
-
-`.agents/skills/lightjob-spec-loop/SKILL.md` bundles the 5-step spec-drafting and worker/judge workflow (repo scan, ambiguity questions, standing gate defaults, `job_lint` to `[]`, separated worker + independent judge). Copy it into `~/.gemini/config/skills/lightjob-spec-loop/` (or your agent's global skills folder) to use it across every repository.
 
 ## Running the tests
 
