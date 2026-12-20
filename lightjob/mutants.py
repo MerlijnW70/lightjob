@@ -336,7 +336,7 @@ def sibling_python(candidate):
 def resolve_python(exe, clone, env):
     is_pytest = PYTEST_NAMES.fullmatch(basename_of(exe)) is not None
     if "/" in exe or "\\" in exe:
-        candidate = Path(exe)
+        candidate = Path(exe.replace("\\", "/") if os.name != "nt" else exe)
         if not candidate.is_absolute():
             candidate = Path(clone) / candidate
         if is_pytest:

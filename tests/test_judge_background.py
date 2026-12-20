@@ -112,7 +112,7 @@ class FinishTests(BackgroundCase):
         self.assertNotIn("judging", self.app.status(self.job))
 
     def test_the_child_starts_detached_and_falls_back_without_breakaway(self):
-        counter = Counter(fail=1)
+        counter = Counter(fail=1 if os.name == "nt" else 0)
         self.app.popen = counter
         self.app.deliver(self.job, self.delivery(self.good_files()))
         started = self.app.judge_start(self.job)

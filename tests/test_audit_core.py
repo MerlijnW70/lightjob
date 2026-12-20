@@ -1,3 +1,4 @@
+import contextlib
 import os
 import signal
 import sys
@@ -8,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from lightjob import judge, server
+from lightjob import judge, mutants, server
 from lightjob.store import LightjobError, Store, read_json, write_json
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -66,7 +67,7 @@ class AuditCloneTests(CloneCase):
     def _symlink_ctx(target, link, is_dir=False):
         try:
             os.symlink(target, link, target_is_directory=is_dir)
-            return mock.nullcontext()
+            return contextlib.nullcontext()
         except OSError:
             link.mkdir() if is_dir else link.write_text("x\n", encoding="utf-8")
             orig = Path.is_symlink
@@ -233,6 +234,32 @@ class JudgeAndServerRobustnessTests(unittest.TestCase):
         diff = "\n".join(["--- a/q.sql", "+++ b/q.sql", "@@ -1,2 +1,2 @@", "--- comment", "+++ x", " SELECT 1;",
                           "--- a/o.sql", "+++ b/o.sql", "@@ -1 +1 @@", "--- old", "+++ new"])
         self.assertEqual(judge.diff_stats(diff), {"added": 2, "removed": 2, "total": 4})
+
+    def test_resolve_python_normalizes_backslashes_on_posix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clone = Path(tmp)
+            py = clone / ".venv" / "Scripts" / "python.exe"
+            py.parent.mkdir(parents=True)
+            py.write_bytes(b"")
+            expected = str(py.resolve())
+            self.assertEqual(mutants.resolve_python(r".venv\Scripts\pytest.exe", clone, {}), expected)
+            self.assertEqual(mutants.resolve_python(r".venv\Scripts\python.exe", clone, {}), expected)
+            seen = []
+            path_cls = type(clone)
+
+            def track_path(arg):
+                seen.append(arg)
+                return path_cls(arg)
+
+            with mock.patch("lightjob.mutants.os.name", "posix"), \
+                 mock.patch("lightjob.mutants.Path", side_effect=track_path):
+                self.assertEqual(mutants.resolve_python(r".venv\Scripts\pytest.exe", clone, {}), expected)
+            self.assertEqual(seen[0], ".venv/Scripts/pytest.exe")
+            seen.clear()
+            with mock.patch("lightjob.mutants.os.name", "nt"), \
+                 mock.patch("lightjob.mutants.Path", side_effect=track_path):
+                mutants.resolve_python(r".venv\Scripts\pytest.exe", clone, {})
+            self.assertEqual(seen[0], r".venv\Scripts\pytest.exe")
 
 
 if __name__ == "__main__":

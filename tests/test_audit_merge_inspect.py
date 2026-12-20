@@ -21,7 +21,11 @@ class RemoveTreeTests(unittest.TestCase):
             sub.mkdir(parents=True)
             item = sub / "ro.txt"
             item.write_text("data", encoding="utf-8")
-            os.chmod(item, stat.S_IREAD)
+            if os.name == "nt":
+                os.chmod(item, stat.S_IREAD)
+            else:
+                os.chmod(item, 0o444)
+                os.chmod(sub, 0o555)
             seen = []
             real_chmod = os.chmod
 
@@ -29,12 +33,23 @@ class RemoveTreeTests(unittest.TestCase):
                 seen.append((target, mode))
                 return real_chmod(target, mode)
 
-            with mock.patch("lightjob.merging.os.chmod", side_effect=track_chmod):
-                result = merging.remove_tree(root)
+            try:
+                with mock.patch("lightjob.merging.os.chmod", side_effect=track_chmod):
+                    result = merging.remove_tree(root)
+            finally:
+                if os.name != "nt" and sub.exists():
+                    real_chmod(sub, stat.S_IRWXU)
+                if item.exists():
+                    real_chmod(item, stat.S_IWUSR)
             self.assertIsNone(result)
             self.assertFalse(root.exists())
-            self.assertEqual(len(seen), 1)
-            self.assertTrue(seen[0][0].endswith("ro.txt") and seen[0][1] == stat.S_IWUSR)
+            if os.name == "nt":
+                self.assertEqual(len(seen), 1)
+                self.assertTrue(seen[0][0].endswith("ro.txt") and seen[0][1] == stat.S_IWUSR)
+            else:
+                self.assertEqual(len(seen), 2)
+                self.assertTrue(seen[0][0].endswith("sub") and seen[0][1] == stat.S_IRWXU)
+                self.assertTrue(seen[1][0].endswith("ro.txt") and seen[1][1] == stat.S_IWUSR)
 
     def test_skips_chmod_for_writable_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -52,13 +67,51 @@ class RemoveTreeTests(unittest.TestCase):
             root.mkdir()
             item = root / "file.txt"
             item.write_text("x", encoding="utf-8")
-            os.chmod(item, stat.S_IREAD)
+            if os.name == "nt":
+                os.chmod(item, stat.S_IREAD)
+            else:
+                os.chmod(item, 0o444)
+                os.chmod(root, 0o555)
             try:
                 with mock.patch("lightjob.merging.os.chmod", side_effect=PermissionError("denied chmod")):
                     result = merging.remove_tree(root)
                 self.assertEqual(result, f"cannot remove {root}: denied chmod")
             finally:
+                if os.name != "nt":
+                    os.chmod(root, stat.S_IRWXU)
                 os.chmod(item, stat.S_IWUSR)
+
+    def test_retry_remove_posix_and_directory_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sub = Path(tmp) / "sub"
+            nested = sub / "dir"
+            nested.mkdir(parents=True)
+            item = sub / "f.txt"
+            item.write_text("x", encoding="utf-8")
+            sub_s, nested_s, item_s = str(sub), str(nested), str(item)
+            missing_s = str(Path(tmp) / "missing" / "f.txt")
+            retried = []
+            with mock.patch("lightjob.merging.os.name", "posix"), \
+                 mock.patch("lightjob.merging.os.chmod") as chmod_mock:
+                merging._retry_remove(retried.append, item_s, PermissionError("ro"))
+                self.assertEqual(chmod_mock.call_args_list, [
+                    mock.call(sub_s, stat.S_IRWXU),
+                    mock.call(item_s, stat.S_IWUSR),
+                ])
+                chmod_mock.reset_mock()
+                merging._retry_remove(retried.append, nested_s, PermissionError("ro"))
+                self.assertEqual(chmod_mock.call_args_list, [
+                    mock.call(sub_s, stat.S_IRWXU),
+                    mock.call(nested_s, stat.S_IRWXU),
+                ])
+                chmod_mock.reset_mock()
+                merging._retry_remove(retried.append, missing_s, PermissionError("ro"))
+                self.assertEqual(chmod_mock.call_args_list, [mock.call(missing_s, stat.S_IWUSR)])
+            with mock.patch("lightjob.merging.os.name", "nt"), \
+                 mock.patch("lightjob.merging.os.chmod") as chmod_mock:
+                merging._retry_remove(retried.append, nested_s, PermissionError("ro"))
+                self.assertEqual(chmod_mock.call_args_list, [mock.call(nested_s, stat.S_IRWXU)])
+            self.assertEqual(retried, [item_s, nested_s, missing_s, nested_s])
 
     def test_skips_upfront_os_walk(self):
         with mock.patch("lightjob.merging.os.walk", side_effect=AssertionError("os.walk called")), \

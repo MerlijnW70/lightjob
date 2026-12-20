@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -44,7 +45,7 @@ with open(sys.argv[1], "rb"):
         time.sleep(0.02)
 (git / "holding").unlink()
 """
-HOLD_HOOK = """echo call >> .git/calls
+HOLD_HOOK = f"""echo call >> .git/calls
 if [ -f .git/holding ]; then
   if [ -f .git/release-on-retry ]; then
     touch .git/release
@@ -53,8 +54,21 @@ if [ -f .git/holding ]; then
   exit 0
 fi
 touch .git/held
-python .git/hold.py "$(cat .git/hold-target)" > /dev/null 2>&1 < /dev/null &
+{shlex.quote(sys.executable)} .git/hold.py "$(cat .git/hold-target)" > /dev/null 2>&1 < /dev/null &
 while [ ! -f .git/holding ]; do sleep 0.02; done
+"""
+POSIX_HOLD_HOOK = """echo call >> .git/calls
+if [ -f .git/holding ]; then
+  if [ -f .git/release-on-retry ]; then
+    rm -f .git/holding
+    exit 0
+  fi
+  echo "error: Permission denied" >&2
+  exit 1
+fi
+touch .git/holding
+echo "error: Permission denied" >&2
+exit 1
 """
 LINES = "".join(f"line {n}\n" for n in range(1, 11))
 
@@ -76,14 +90,20 @@ def write_hook(repo, name, body):
 
 
 def hold_on_first_apply(repo, target, release_on_retry):
-    (Path(repo) / ".git" / "hold.py").write_text(HOLD, encoding="utf-8")
-    (Path(repo) / ".git" / "hold-target").write_text(target, encoding="utf-8")
     if release_on_retry:
         (Path(repo) / ".git" / "release-on-retry").write_text("", encoding="utf-8")
+    if os.name != "nt":
+        write_hook(repo, "pre-applypatch", POSIX_HOLD_HOOK)
+        return
+    (Path(repo) / ".git" / "hold.py").write_text(HOLD, encoding="utf-8")
+    (Path(repo) / ".git" / "hold-target").write_text(target, encoding="utf-8")
     write_hook(repo, "applypatch-msg", HOLD_HOOK)
 
 
 def release(repo):
+    if os.name != "nt":
+        (Path(repo) / ".git" / "holding").unlink(missing_ok=True)
+        return
     (Path(repo) / ".git" / "release").write_text("", encoding="utf-8")
     while (Path(repo) / ".git" / "holding").exists():
         time.sleep(0.02)

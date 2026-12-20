@@ -1,4 +1,4 @@
-import json, queue, stat, tempfile, threading, unittest
+import json, os, queue, stat, tempfile, threading, unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -25,17 +25,20 @@ def fake_entry(path, *, is_dir=False, is_file=False, is_link=False, size=0, fail
 
 class FastPruneUnitTests(unittest.TestCase):
     def test_long_path_windows_and_posix(self):
+        sample = Path("a/b")
+        sample_str = str(sample)
         with mock.patch("lightjob.merging.os.name", "posix"):
-            self.assertEqual(merging.long_path(Path("a/b")), str(Path("a/b")))
+            self.assertEqual(merging.long_path(sample), sample_str)
             self.assertEqual(merging.long_path("\\\\server\\share\\x"), "\\\\server\\share\\x")
-        with mock.patch("lightjob.merging.os.name", "nt"):
-            self.assertEqual(merging.long_path("\\\\?\\C:\\keep"), "\\\\?\\C:\\keep")
-            self.assertEqual(merging.long_path("\\\\?\\UNC\\srv\\sh"), "\\\\?\\UNC\\srv\\sh")
-            with mock.patch("lightjob.merging.Path.resolve", return_value=Path("\\\\srv\\share\\sub")):
-                self.assertEqual(merging.long_path("\\\\srv\\share\\sub"), "\\\\?\\UNC\\srv\\share\\sub")
-            with tempfile.TemporaryDirectory() as tmp:
-                target = Path(tmp) / "sub"
-                self.assertEqual(merging.long_path(target), "\\\\?\\" + str(target.resolve()))
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "sub"
+            expected = "\\\\?\\" + os.path.realpath(str(target))
+            with mock.patch("lightjob.merging.os.name", "nt"):
+                self.assertEqual(merging.long_path("\\\\?\\C:\\keep"), "\\\\?\\C:\\keep")
+                self.assertEqual(merging.long_path("\\\\?\\UNC\\srv\\sh"), "\\\\?\\UNC\\srv\\sh")
+                with mock.patch("lightjob.merging.os.path.realpath", return_value="\\\\srv\\share\\sub"):
+                    self.assertEqual(merging.long_path("\\\\srv\\share\\sub"), "\\\\?\\UNC\\srv\\share\\sub")
+                self.assertEqual(merging.long_path(target), expected)
 
     def test_tree_bytes_empty_nested_symlinks_and_unreadable(self):
         with tempfile.TemporaryDirectory() as tmp:

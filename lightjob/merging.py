@@ -65,7 +65,7 @@ def long_path(path):
     raw = str(path)
     if os.name != "nt" or raw.startswith("\\\\?\\"):
         return raw
-    resolved = str(Path(raw).resolve())
+    resolved = os.path.realpath(raw)
     if resolved.startswith("\\\\"):
         return "\\\\?\\UNC\\" + resolved[2:]
     return "\\\\?\\" + resolved
@@ -94,7 +94,11 @@ def tree_bytes(path):
 def _retry_remove(func, target, exc):
     if not isinstance(exc, PermissionError):
         raise exc
-    os.chmod(target, stat.S_IWUSR)
+    if os.name != "nt":
+        parent = os.path.dirname(target)
+        if os.path.exists(parent):
+            os.chmod(parent, stat.S_IRWXU)
+    os.chmod(target, stat.S_IRWXU if os.path.isdir(target) else stat.S_IWUSR)
     func(target)
 
 
