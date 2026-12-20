@@ -5,7 +5,7 @@ Why: `job_verdict(pass=True)` ignores failed `diff` and `mutants` checks, `judge
 ## Requirements
 
 R1: In `lightjob/jobs.py`, refuse `verdict(pass=True)` when `checks["diff"]` or `checks["mutants"]` failed (add `"diff"` and `"mutants"` to the failing check tuple in `verdict`).
-R2: In `lightjob/judge.py`, in `judge_delivery`, when `gate.mutants is not None` and either `checks["scope"]["passed"]` or `checks["gate"]["passed"]` is `False`, skip running `cargo_check` and `mutation_check` and record `checks["mutants"] = {"passed": True, "skipped": "scope or gate failed", "n": gate.mutants}` so failing rounds finish without running coverage or `cargo-mutants`; update `test_failing_baseline_skips_the_check` in `tests/test_mutants.py` to test both the fast skip in `judge_delivery` and `mutation_check` directly for `"baseline failing"`.
+R2: In `lightjob/judge.py`, in `judge_delivery`, when `gate.mutants is not None` and either `checks["scope"]["passed"]` or `checks["gate"]["passed"]` is `False`, skip running `cargo_check` and `mutation_check` and record `checks["mutants"] = {"passed": True, "skipped": "scope or gate failed", "n": gate.mutants, "made": 0}` so failing rounds finish without running coverage or `cargo-mutants`; update `test_failing_baseline_skips_the_check` in `tests/test_mutants.py` and `test_pytest_failing_baseline_skips` in `tests/test_mutants_pytest.py` to test both the fast skip in `judge_delivery` and `mutation_check` directly for `"baseline failing"`.
 R3: In `lightjob/jobs.py`, reject any symlink inside the delivery `dir` in `_deliver_dir` or inside `evidence` in `deliver_clone` with a `LightjobError` before calling `shutil.copytree`.
 R4: In `lightjob/store.py` and `lightjob/jobs.py`, add a lightweight cross-process context-manager lock `Store.lock(name="state")` using an atomic `O_CREAT | O_EXCL` lockfile under `self.root` with retry and stale-lock recovery (over `60` seconds old), and hold it around `post` ID allocation+save, `pay` ledger+job save, and `_gate_folder` creation; in `judge_start`, write initial `{"started": started}` to `status_path` before spawning the child process, update `pid` after spawn, and use `status.get("started", 0)` in `judging`, `judge_wait`, `resume_judging`, and `next_action`.
 R5: In `lightjob/jobs.py`, in `prune(clones=True)`, collect normalized `clone.json` paths of all unfinished jobs (including paused jobs and paid jobs with `merge_due=True`) and refuse to delete any clone path referenced by an unfinished job.
@@ -46,6 +46,7 @@ lightjob/jobs.py
 lightjob/judge.py
 lightjob/server.py
 tests/test_mutants.py
+tests/test_mutants_pytest.py
 tests/test_audit_core.py
 ```
 
