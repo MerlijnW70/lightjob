@@ -451,6 +451,24 @@ class Lightjob:
                     errors.append({"job": job_id, "path": str(target), "error": failure})
                     continue
             pruned.append({"job": job_id, "kind": kind, "path": str(target), "bytes": size})
+        pruned_drafts = 0
+        drafts_dir = self.store.root / "drafts"
+        if remaining == 0 and drafts_dir.is_dir():
+            for path in sorted(drafts_dir.glob("*.json")):
+                try:
+                    draft = read_json(path)
+                except ValueError:
+                    continue
+                if not isinstance(draft, dict) or "repo" not in draft or "rel" not in draft:
+                    continue
+                if not (Path(draft["repo"]) / draft["rel"]).is_file():
+                    if not dry_run:
+                        try:
+                            path.unlink()
+                        except OSError as exc:
+                            errors.append({"job": "draft", "path": str(path), "error": str(exc)})
+                            continue
+                    pruned_drafts += 1
         result = {
             "dry_run": dry_run,
             "jobs": len({item["job"] for item in pruned}),
@@ -459,6 +477,8 @@ class Lightjob:
             "pruned": pruned,
             "errors": errors,
         }
+        if pruned_drafts:
+            result["drafts"] = pruned_drafts
         if remaining:
             result["stopped"] = True
             result["remaining"] = remaining

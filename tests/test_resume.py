@@ -291,7 +291,7 @@ class ArgumentTests(ResumeCase):
 
     def test_the_tool_schema_has_no_required_argument(self):
         schema = TOOL_NAMES["job_resume"]["inputSchema"]
-        self.assertEqual(sorted(schema["properties"]), ["job", "repo"])
+        self.assertEqual(sorted(schema["properties"]), ["job", "limit", "repo"])
         self.assertNotIn("required", schema)
         self.assertFalse(schema["additionalProperties"])
 

@@ -246,6 +246,8 @@ TOOLS = [
             "properties": {
                 "job": JOB,
                 "repo": {"type": "string", "description": "Only jobs of this repository directory."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500,
+                          "description": "Without job: newest N jobs and drafts to return (default 20)."},
             },
             "additionalProperties": False,
         },
@@ -286,6 +288,8 @@ PRUNE_BUDGET = 60
 TEXT_LIMIT = 120
 STATUS_LIMIT = 20
 STATUS_LIMIT_MAX = 500
+RESUME_LIMIT = 20
+RESUME_LIMIT_MAX = 500
 STATUS_FIELDS = ("id", "title", "state", "rounds", "bounty", "judging", "last_fail_reason",
                  "closed_reason", "questions", "versions", "notes")
 MERGE_FIELDS = ("attempt", "delivery", "merged", "head", "failed", "attempted")
@@ -379,6 +383,36 @@ def status_answer(status, limit=STATUS_LIMIT):
     return compact(out)
 
 
+def resume_answer(result, limit=RESUME_LIMIT):
+    if "jobs" not in result:
+        return result
+    jobs = result["jobs"]
+    drafts = result["drafts"]
+    if len(jobs) <= limit and len(drafts) <= limit:
+        return result
+    out = dict(result)
+    if len(jobs) > limit:
+        out["jobs"] = jobs[-limit:]
+        out["total_jobs"] = len(jobs)
+        out["more_jobs"] = len(jobs) - limit
+    if len(drafts) > limit:
+        out["drafts"] = drafts[-limit:]
+        out["total_drafts"] = len(drafts)
+        out["more_drafts"] = len(drafts) - limit
+    return out
+
+
+def parse_limit(args, job_id, default, maximum):
+    if "limit" not in args:
+        return default
+    if job_id is not None:
+        raise LightjobError("limit cannot be combined with job")
+    limit = args["limit"]
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= maximum:
+        raise LightjobError(f"limit must be an integer from 1 to {maximum}, got {limit!r}")
+    return limit
+
+
 def evidence_images(value):
     images = []
     for item in value.get("evidence", []):
@@ -441,18 +475,13 @@ def call_tool(app, name, args):
     if name == "job_note":
         return app.note(args.get("job"), args.get("text"))
     if name == "job_resume":
-        return app.resume(args.get("job"), args.get("repo"))
+        job_id = args.get("job")
+        limit = parse_limit(args, job_id, RESUME_LIMIT, RESUME_LIMIT_MAX)
+        return resume_answer(app.resume(job_id, args.get("repo")), limit=limit)
     if name == "job_prune":
         return app.prune(args.get("dry_run", False), args.get("clones", False), budget=PRUNE_BUDGET)
     job_id = args.get("job")
-    if "limit" in args:
-        if job_id is not None:
-            raise LightjobError("limit cannot be combined with job")
-        limit = args["limit"]
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= STATUS_LIMIT_MAX:
-            raise LightjobError(f"limit must be an integer from 1 to {STATUS_LIMIT_MAX}, got {limit!r}")
-    else:
-        limit = STATUS_LIMIT
+    limit = parse_limit(args, job_id, STATUS_LIMIT, STATUS_LIMIT_MAX)
     return status_answer(app.status(job_id), limit=limit)
 
 
@@ -506,13 +535,15 @@ def print_resume(root, repo, stdout):
 def prune_text(app, dry_run=False, clones=False):
     result = app.prune(dry_run=dry_run, clones=clones)
     dirs = result["dirs"]
+    drafts = result.get("drafts", 0)
     errors = result["errors"]
-    if dirs == 0 and not errors:
+    if dirs == 0 and drafts == 0 and not errors:
         return f"lightjob: nothing to prune (state {app.store.root}).\n", False
     verb = "would prune" if dry_run else "pruned"
+    extra = f", {drafts} missing draft(s)" if drafts > 0 else ""
     lines = [
         f"lightjob: {verb} {dirs} dir(s) across {result['jobs']} job(s), "
-        f"{result['bytes']} bytes (state {app.store.root})."
+        f"{result['bytes']} bytes{extra} (state {app.store.root})."
     ]
     for item in errors:
         lines.append(f"error {item['job']} {item['path']}: {item['error']}")
