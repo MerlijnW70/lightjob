@@ -253,7 +253,15 @@ TOOLS = [
     {
         "name": "job_status",
         "description": "Without job: all jobs with state, rounds and bounty. With job: its full history.",
-        "inputSchema": {"type": "object", "properties": {"job": JOB}, "additionalProperties": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job": JOB,
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500,
+                          "description": "Without job: newest N jobs to return (default 20)."},
+            },
+            "additionalProperties": False,
+        },
     },
     {
         "name": "job_prune",
@@ -276,6 +284,12 @@ TAIL_LINES = 20
 WAIT_DEFAULT = 90
 PRUNE_BUDGET = 60
 TEXT_LIMIT = 120
+STATUS_LIMIT = 20
+STATUS_LIMIT_MAX = 500
+STATUS_FIELDS = ("id", "title", "state", "rounds", "bounty", "judging", "last_fail_reason",
+                 "closed_reason", "questions", "versions", "notes")
+MERGE_FIELDS = ("attempt", "delivery", "merged", "head", "failed", "attempted")
+DELIVERY_FIELDS = ("n", "sha256", "delivered", "version")
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif"}
 
 
@@ -325,12 +339,44 @@ def judge_answer(report):
                 checks[name]["not_run"] = check["not_run"]
     gate = [[c["exit_code"], c["seconds"]] for c in report["checks"]["gate"]["commands"]]
     items = [[i["id"], i["kind"], i["file"], i.get("line"), i["text"][:TEXT_LIMIT]] for i in report["open_items"]]
-    answer = {"passed": report["passed"], "checks": checks, "gate": gate, "open_items": items, "report": report["path"]}
+    answer = {"passed": report["passed"], "checks": checks, "gate": gate, "open_items": items}
+    if "path" in report:
+        answer["report"] = report["path"]
     evidence = [{"id": i["id"], "file": i["file"], "sha256": i["sha256"], "path": i["path"]}
                 for i in report["open_items"] if i["kind"] == "evidence"]
     if evidence:
         answer["evidence"] = evidence
     return answer
+
+
+def compact_report(report):
+    extra = {k: report[k] for k in ("delivery", "judged") if k in report}
+    return {**extra, **judge_answer(report)}
+
+
+def status_answer(status, limit=STATUS_LIMIT):
+    if "jobs" in status and "id" not in status:
+        jobs = status["jobs"]
+        if len(jobs) > limit:
+            return {"jobs": jobs[-limit:], "total": len(jobs), "more": len(jobs) - limit}
+        return status
+    if "id" not in status:
+        return status
+    out = {k: status[k] for k in STATUS_FIELDS if k in status}
+    if "reports" in status:
+        out["reports"] = [compact_report(r) for r in status["reports"]]
+    if "merges" in status:
+        out["merges"] = [{k: m[k] for k in MERGE_FIELDS if k in m} for m in status["merges"]]
+    job = status.get("job")
+    if isinstance(job, dict):
+        for k in ("repo", "commit", "verdicts", "payment"):
+            if k in job:
+                out[k] = job[k]
+        if isinstance(job.get("spec"), dict):
+            out["spec"] = {k: job["spec"][k] for k in ("rel", "sha256") if k in job["spec"]}
+        if "deliveries" in job:
+            out["deliveries"] = [{k: d[k] for k in DELIVERY_FIELDS if k in d} for d in job["deliveries"]]
+    return compact(out)
 
 
 def evidence_images(value):
@@ -398,7 +444,16 @@ def call_tool(app, name, args):
         return app.resume(args.get("job"), args.get("repo"))
     if name == "job_prune":
         return app.prune(args.get("dry_run", False), args.get("clones", False), budget=PRUNE_BUDGET)
-    return app.status(args.get("job"))
+    job_id = args.get("job")
+    if "limit" in args:
+        if job_id is not None:
+            raise LightjobError("limit cannot be combined with job")
+        limit = args["limit"]
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= STATUS_LIMIT_MAX:
+            raise LightjobError(f"limit must be an integer from 1 to {STATUS_LIMIT_MAX}, got {limit!r}")
+    else:
+        limit = STATUS_LIMIT
+    return status_answer(app.status(job_id), limit=limit)
 
 
 CLEAR_TOOLS = ("job_post", "job_close", "job_pay", "job_merge")
