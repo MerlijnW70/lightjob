@@ -575,7 +575,8 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
     record["made"] = len(mutants)
     deadline = time.monotonic() + gate.mutants_budget
 
-    cache = load_cache(cache_path)
+    timed_out = {"verdict": "killed", "reason": "timeout"}
+    cache = {key: hit for key, hit in load_cache(cache_path).items() if hit != timed_out}
     context = source_context(clone, runner, argv)
     results = [None] * len(mutants)
     jobs = []
@@ -590,7 +591,7 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
             continue
         jobs.append((index, mutant, tests))
 
-    def run_one(job):
+    def run_one(job, again=""):
         index, mutant, tests = job
         room = deadline - time.monotonic()
         if room <= 0:
@@ -601,8 +602,8 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
         stop = limit + 2 * cover["startup"] + 5
         ran = run_harness({"mode": "run", "argv": argv, "tests": tests, "target": norm(Path(clone) / mutant.file),
                            "source": str(source), "limits": test_limits(tests, coverage), "runner": runner}, folder,
-                          f"mutant-{index + 1}", clone, run_env, min(stop, room),
-                          Path(log_root) / "mutants" / f"{index + 1}.log", python=python_exe)
+                          f"mutant-{index + 1}{again}", clone, run_env, min(stop, room),
+                          Path(log_root) / "mutants" / f"{index + 1}{again}.log", python=python_exe)
         entry = {**describe(mutant, context), "tests": len(tests), "limit": round(limit, 3), "seconds": ran["seconds"],
                  "cached": False}
         if ran["timed_out"] and room < stop:
@@ -623,11 +624,17 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
         with ThreadPoolExecutor(max_workers=record["workers"]) as pool:
             for index, entry in pool.map(run_one, jobs):
                 results[index] = entry
+    for job in jobs:
+        if results[job[0]].get("reason") == "timeout":
+            index, entry = run_one(job, "-again")
+            if entry["verdict"] == "not_run":
+                entry["reason"] = "timeout"
+            results[index] = {**entry, "rerun": True}
 
     for entry in results:
         record[entry["verdict"]] += 1
         record["cached"] += entry["cached"]
-        if not entry["cached"] and entry["verdict"] != "not_run" and cache_path is not None:
+        if not entry["cached"] and entry.get("reason") not in ("budget", "timeout") and cache_path is not None:
             cache[entry["key"]] = {key: entry[key] for key in ("verdict", "reason") if key in entry}
         if entry["verdict"] in ("survived", "uncovered"):
             items.append({"kind": "mutant", "file": entry["file"], "line": entry["line"],
