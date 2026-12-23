@@ -428,7 +428,7 @@ class WarmTests(JobCase):
         self.assertEqual(commands, [
             "git am --abort",
             f"git checkout --quiet --force --detach {self.commit}",
-            "git clean -fdx --quiet -e target/",
+            "git clean -ffdx --quiet -e target/",
         ])
         self.assertNotEqual(second["clone"]["reset"][0]["exit_code"], 0)
         self.assertEqual([step["exit_code"] for step in second["clone"]["reset"][1:]], [0, 0])

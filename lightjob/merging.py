@@ -115,12 +115,12 @@ def remove_tree(path):
 
 def apply_patches(cwd, identity, patches, undo):
     names = [str(p) for p in patches]
-    plain = [*identity, "am", "--quiet", *names]
+    plain = [*identity, "am", "--keep-cr", "--quiet", *names]
     am = judge.retried(lambda: run_git(plain, cwd), lambda: undo(plain))
     if am.returncode == 0 or judge.denied(am.stderr):
         return am
     run_git([*identity, "am", "--abort"], cwd)
-    return run_git([*identity, "am", "-3", "--quiet", *names], cwd)
+    return run_git([*identity, "am", "-3", "--keep-cr", "--quiet", *names], cwd)
 
 
 def restore(repo, head, touched):
@@ -169,7 +169,7 @@ def tested(job, gate, env, commands, delivery, dirty, attempt, record):
         return
     log = read(["log", "--no-renames", "--name-only", "-z", "--format=%x01%T", f"{head}..HEAD"], clone)
     tokens = [token.lstrip("\n") for token in log.split("\0")]
-    tree = next(token[1:] for token in tokens if token.startswith("\x01"))
+    tree = next((token[1:] for token in tokens if token.startswith("\x01")), None)
     touched = sorted({token for token in tokens if token and not token.startswith("\x01")})
     hit, record["untested_local_changes"] = split_dirty(dirty, touched, lambda: ignores_case(repo))
     if hit:
@@ -194,6 +194,10 @@ def apply_to_repo(repo, tree, touched, patches, record):
         return f"HEAD of {repo} moved from {head} to {moved} while the merge commands ran"
     if refusal:
         return refusal
+    if tree is None:
+        record["merged"] = True
+        record["already_applied"] = True
+        return None
     hit = split_dirty(dirty, touched, lambda: ignores_case(repo))[0]
     if hit:
         return conflict(repo, hit)

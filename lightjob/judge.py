@@ -777,7 +777,7 @@ def fresh_clone(repo, commit, clone):
 def reset_warm_clone(clone, commit, keep):
     steps = [git_step(["am", "--abort"], clone, JUDGE_IDENTITY)]
     steps.append(git_step(["checkout", "--quiet", "--force", "--detach", commit], clone))
-    clean = ["clean", "-fdx", "--quiet"]
+    clean = ["clean", "-ffdx", "--quiet"]
     for pattern in keep:
         clean += ["-e", pattern]
     steps.append(git_step(clean, clone))
@@ -854,7 +854,7 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root, mut
         applied = False
         detail = "the delivery holds no patches/*.patch file"
     else:
-        am = git([*JUDGE_IDENTITY, "am", "--quiet", *[str(p) for p in patches]], cwd=clone, check=False)
+        am = git([*JUDGE_IDENTITY, "am", "--keep-cr", "--quiet", *[str(p) for p in patches]], cwd=clone, check=False)
         applied = am.returncode == 0
         detail = f"{len(patches)} patch(es) applied with git am" if applied else (am.stdout + am.stderr).strip()
         if not applied:
