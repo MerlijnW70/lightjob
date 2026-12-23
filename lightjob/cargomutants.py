@@ -6,7 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import judge
+from . import judge, mutants
 from .store import read_json, write_json
 
 MIN_BUDGET = 1
@@ -45,24 +45,12 @@ def diff_sections(diff):
     return sections
 
 
+def is_cargo_file(rel):
+    return rel.endswith(".rs") or rel.split("/")[-1] in ("Cargo.toml", "Cargo.lock")
+
+
 def context_sha(clone, version, extra):
-    h = hashlib.sha256()
-    h.update(f"v:{version}\n".encode("utf-8"))
-    h.update(f"a:{' '.join(extra)}\n".encode("utf-8"))
-    root = Path(clone)
-    for name in ("Cargo.toml", "Cargo.lock"):
-        p = root / name
-        if p.is_file():
-            h.update(f"f:{name}\n".encode("utf-8"))
-            h.update(p.read_bytes())
-    tests_dir = root / "tests"
-    if tests_dir.is_dir():
-        for p in sorted(tests_dir.rglob("*.rs")):
-            if p.is_file():
-                rel = p.relative_to(root).as_posix()
-                h.update(f"t:{rel}\n".encode("utf-8"))
-                h.update(p.read_bytes())
-    return h.hexdigest()
+    return mutants.files_sha(f"v:{version}\na:{' '.join(extra)}\n", clone, {"target"}, is_cargo_file)
 
 
 def file_key(clone, rel, ctx):

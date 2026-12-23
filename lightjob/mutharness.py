@@ -349,14 +349,17 @@ def pytest_run(request):
                 os._exit(3)
 
     class RunPlugin:
-        def pytest_runtest_setup(self, item):
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_call(self, item):
             with lock:
                 state["current"] = item.nodeid
                 state["started"] = time.perf_counter()
+            yield
+            with lock:
+                state["current"] = None
 
         def pytest_runtest_teardown(self, item):
             with lock:
-                state["current"] = None
                 state["ran"] += 1
 
         def pytest_runtest_logreport(self, report):

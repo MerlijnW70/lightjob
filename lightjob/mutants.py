@@ -9,6 +9,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import accumulate
 from pathlib import Path
 
 from . import judge
@@ -59,7 +60,7 @@ class Mutant:
 def mutant_paths(diff):
     lines = {}
     for path, line_no, _ in judge.added_lines(diff):
-        if path.endswith(".py") and "tests" not in path.split("/")[:-1]:
+        if path.endswith(".py") and not is_test_file(path):
             lines.setdefault(path, set()).add(line_no)
     return lines
 
@@ -77,7 +78,7 @@ def non_python_suffixes(diff):
 
 
 def split_lines(text):
-    return re.findall(r"[^\n]*\n|[^\n]+$", text)
+    return re.findall(r"[^\r\n]*(?:\r\n?|\n)|[^\r\n]+", text)
 
 
 def walk(node, stmt_line, in_fstring):
@@ -173,10 +174,11 @@ def file_mutants(path, data, wanted):
     except (UnicodeDecodeError, SyntaxError, ValueError):
         return []
     lines = split_lines(text)
+    git_lines = list(accumulate((line.endswith("\n") for line in lines), initial=1))
     sha = hashlib.sha256(data).hexdigest()
     found = []
     for stmt_line, kind, operator, (lineno, start, end, new) in edits(tree, lines):
-        if lineno not in wanted:
+        if git_lines[lineno - 1] not in wanted:
             continue
         raw = lines[lineno - 1].encode("utf-8")
         changed = (raw[:start] + new.encode("utf-8") + raw[end:]).decode("utf-8")
@@ -413,6 +415,11 @@ def merge_coverage(outcomes, ids):
                      for path, lines in hits.items()}}
 
 
+def startup_seconds(listed, runs):
+    return max([listed["seconds"], *(run["seconds"] - sum(test["seconds"] for test in run["outcome"]["tests"])
+                                    for run in runs)])
+
+
 def parallel_cover(argv, targets, tracer, folder, clone, run_env, limit, log_root, python=None, runner="unittest"):
     start = time.monotonic()
     logs = Path(log_root) / "mutants"
@@ -422,7 +429,8 @@ def parallel_cover(argv, targets, tracer, folder, clone, run_env, limit, log_roo
         return {**listed, "seconds": round(time.monotonic() - start, 3), "groups": 0}
     ids = listed["outcome"]["tests"]
     if not ids:
-        return {**listed, "outcome": {"tracer": tracer, "tests": [], "failed": [], "hits": {}}, "groups": 0}
+        return {**listed, "outcome": {"tracer": tracer, "tests": [], "failed": [], "hits": {}}, "groups": 0,
+                "startup": startup_seconds(listed, [])}
     groups = cover_groups(ids, os.cpu_count() or 1)
     left = limit - (time.monotonic() - start)
 
@@ -437,6 +445,7 @@ def parallel_cover(argv, targets, tracer, folder, clone, run_env, limit, log_roo
     outcome = None if bad else merge_coverage([r["outcome"] for r in runs], ids)
     worst = bad or runs[0]
     return {"exit_code": worst["exit_code"], "timed_out": any(r["timed_out"] for r in runs), "outcome": outcome,
+            "startup": None if bad else startup_seconds(listed, runs),
             "log": worst["log"], "seconds": round(time.monotonic() - start, 3), "groups": len(groups)}
 
 
@@ -475,22 +484,28 @@ def is_test_file(rel):
     return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
 
 
-def test_context(clone, runner, argv):
-    h = hashlib.sha256()
-    h.update(f"{runner}\0{json.dumps(list(argv))}\0".encode("utf-8"))
+def files_sha(seed, clone, skip, wanted):
+    h = hashlib.sha256(seed.encode("utf-8"))
     root = Path(clone)
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS)
-        rel_dir = Path(dirpath).relative_to(root).as_posix()
-        prefix = "" if rel_dir == "." else f"{rel_dir}/"
+        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in skip]
         for name in filenames:
-            rel = f"{prefix}{name}"
-            if is_test_file(rel):
-                found.append((rel, Path(dirpath) / name))
+            path = Path(dirpath) / name
+            rel = path.relative_to(root).as_posix()
+            if wanted(rel) and path.is_file():
+                found.append((rel, path))
     for rel, path in sorted(found):
         h.update(f"{rel}\0".encode("utf-8") + path.read_bytes() + b"\0")
     return h.hexdigest()
+
+
+def test_context(clone, runner, argv):
+    return files_sha(f"{runner}\0{json.dumps(list(argv))}\0", clone, SKIP_DIRS, is_test_file)
+
+
+def source_context(clone, runner, argv):
+    return files_sha(test_context(clone, runner, argv), clone, SKIP_DIRS, lambda rel: rel.endswith(".py"))
 
 
 def load_cache(cache_path):
@@ -557,7 +572,7 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
     deadline = time.monotonic() + gate.mutants_budget
 
     cache = load_cache(cache_path)
-    context = test_context(clone, runner, argv)
+    context = source_context(clone, runner, argv)
     results = [None] * len(mutants)
     jobs = []
     for index, mutant in enumerate(mutants):
@@ -579,13 +594,14 @@ def mutation_check(clone, diff, gate, env, work, log_root, cache_path, tracer="a
         source = folder / f"mutant-{index + 1}.py"
         source.write_text(mutant.source, encoding="utf-8", newline="")
         limit = time_limit(tests, coverage)
+        stop = limit + 2 * cover["startup"] + 5
         ran = run_harness({"mode": "run", "argv": argv, "tests": tests, "target": norm(Path(clone) / mutant.file),
                            "source": str(source), "limits": test_limits(tests, coverage), "runner": runner}, folder,
-                          f"mutant-{index + 1}", clone, run_env, min(limit, room),
+                          f"mutant-{index + 1}", clone, run_env, min(stop, room),
                           Path(log_root) / "mutants" / f"{index + 1}.log", python=python_exe)
         entry = {**describe(mutant, context), "tests": len(tests), "limit": round(limit, 3), "seconds": ran["seconds"],
                  "cached": False}
-        if ran["timed_out"] and room < limit:
+        if ran["timed_out"] and room < stop:
             entry.update(verdict="not_run", reason="budget")
         elif ran["timed_out"]:
             entry.update(verdict="killed", reason="timeout")
