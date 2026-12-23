@@ -18,7 +18,7 @@ from lightjob.jobs import Lightjob
 from lightjob.judge import (block_comment_after, check_brief, comment_hits, deviation_lines, deviation_refs, glob_regex, outside_scope,
                             parse_brief, parse_env, parse_examples, parse_spec, retried, shortcut_hits,
                             undo_failed)
-from lightjob.store import LightjobError
+from lightjob.store import LightjobError, sha256_bytes
 
 SUITES = []
 LOCK = threading.Lock()
@@ -482,8 +482,17 @@ class EnvTests(JobCase):
 
 
 class MalformedEnvTests(JobCase):
-    def spec_text(self):
-        return make_spec(self.gate_lines, [FENCE + "lightjob-env", "GOOD=1", "not a pair", FENCE, ""])
+    def setUp(self):
+        super().setUp()
+        text = make_spec(self.gate_lines, [FENCE + "lightjob-env", "GOOD=1", "not a pair", FENCE, ""])
+        (self.repo / "docs" / "spec.md").write_bytes(text.encode("utf-8"))
+        git(["commit", "--quiet", "-am", "malformed"], self.repo)
+        self.commit = head_of(self.repo)
+        job = self.app.store.load_job(self.job)
+        sha = sha256_bytes(text.encode("utf-8"))
+        spec = {**job["spec"], "sha256": sha, "commit_sha256": sha}
+        self.app.store.save_job({**job, "commit": self.commit, "spec": spec,
+                                 "versions": [{**spec, "commit": self.commit, "pinned": job["created"]}]})
 
     def test_malformed_env_line_is_refused(self):
         self.app.deliver(self.job, self.delivery(self.good_files()))
