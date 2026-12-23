@@ -708,9 +708,9 @@ FULL_REQUIREMENTS = (
 
 
 MUTATION_RULE = (
-    "Every added line in a language lightjob can mutate is mutated by the judge; each mutant your tests let "
-    "survive is an open item that blocks a pass until the judge accepts it. Write tests that fail when any "
-    "added line changes."
+    "The judge mutates added lines in a language lightjob can mutate and tries at most the `mutants` number of "
+    "the gate; each mutant your tests let survive is an open item that blocks a pass until the judge accepts it. "
+    "Write tests that fail when any added line changes."
 )
 
 

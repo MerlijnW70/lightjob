@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import cargomutants, mutants, numbers
+from . import cargomutants, inspecting, mutants, numbers
 from .store import LightjobError, sha256_file
 
 DEFAULT_TIMEOUT = 1800
@@ -523,7 +523,7 @@ def new_lines(diff):
         in_hunk = new_left > 0
         new_left -= line[:1] in ("+", " ", "")
         if line.startswith("+++ ") and not in_hunk:
-            target = line[4:].rstrip("\t")
+            target = inspecting.unquote_path(line[4:].rstrip("\t"))
             path = target[2:] if target.startswith("b/") else None
         elif line.startswith("@@"):
             found = re.match(r"@@ -\S+ \+(\d+)", line)

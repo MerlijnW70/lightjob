@@ -24,12 +24,12 @@ RULES = (
     "English only.",
     "No comments and no docstrings, unless the gate says `comments: allowed`.",
     "No skipped tests, no special cases for tests, no TODOs.",
-    "Every added line in a language lightjob can mutate is mutated by the judge; each mutant your tests let "
-    "survive is an open item that blocks a pass until the judge accepts it. Write tests that fail when any "
-    "added line changes.",
+    "The judge mutates added lines in a language lightjob can mutate and tries at most the `mutants` number of "
+    "the gate; each mutant your tests let survive is an open item that blocks a pass until the judge accepts it. "
+    "Write tests that fail when any added line changes.",
     "Every number written comes from a command that was run.",
     "Each deviation names the requirement or edge case it touches (`R<n>` or `E<n>`), or `none`.",
-    "Commit only source files.",
+    "Commit only source files, and no merge commits; a full gate run with uncommitted changes backs no delivery.",
     "Never change the job's repository itself; work in a clone.",
     "Keep your clone outside temporary folders, for example under your home folder; job_resume warns about a "
     "clone in a temporary folder.",
@@ -60,6 +60,7 @@ NOTES_RULE = ("Notes are context only; the spec and its versions decide. "
               "Change a requirement with job_answer and a new spec version.")
 ITEM_LIMIT = 20
 REF_LIMIT = 10
+UNREAD_JOB = "a job file could not be read, so the clone may be the repository of that job"
 PACKAGE_PARENT = Path(__file__).resolve().parent.parent
 
 
@@ -92,7 +93,7 @@ def unsaved_work(path, places):
 
 
 def _number(value, name):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < float("inf"):
         raise LightjobError(f"{name} must be a positive number, got {value!r}")
     return value
 
@@ -101,6 +102,23 @@ def _text(value, name):
     if not isinstance(value, str) or not value.strip():
         raise LightjobError(f"{name} must be a non-empty string")
     return value.strip()
+
+
+def is_draft(value):
+    return (isinstance(value, dict) and type(value.get("warnings")) is int
+            and all(isinstance(value.get(key), str) for key in ("repo", "rel", "linted")))
+
+
+def dirty_files(clone):
+    return judge.git(["diff", "--name-only", "HEAD"], cwd=clone).stdout.splitlines()
+
+
+def merged_head(job):
+    return next((m["head"] for m in job.get("merges", []) if m["merged"]), None)
+
+
+def paid_unmerged(job):
+    return job["payment"] is not None and (job.get("merge_due", False) or job.get("closed") is not None)
 
 
 def _reject_symlinks(root, label):
@@ -212,7 +230,7 @@ class Lightjob:
                     draft = read_json(path)
                 except ValueError:
                     continue
-                if repo is not None and not same_path(draft["repo"], repo):
+                if not is_draft(draft) or (repo is not None and not same_path(draft["repo"], repo)):
                     continue
                 if not (Path(draft["repo"]) / draft["rel"]).is_file():
                     draft["missing"] = True
@@ -410,8 +428,14 @@ class Lightjob:
         if not isinstance(paused, bool):
             raise LightjobError(f"paused must be true or false, got {paused!r}")
         state = self.state(job)
-        if state in ("paid", "closed"):
-            raise LightjobError(f"job {job['id']} is {state}; only a job that is neither paid nor closed can be closed")
+        due = state == "paid" and job.get("merge_due", False)
+        if state in ("paid", "closed") and not due:
+            raise LightjobError(f"job {job['id']} is {state}; only a job that is neither paid nor closed, or a paid "
+                                "job whose merge is due, can be closed")
+        if due and paused:
+            raise LightjobError(f"job {job['id']} is paid; a paid job cannot be paused, only closed without a merge")
+        if due:
+            job["merge_due"] = False
         job["closed"] = {"reason": reason, "closed": now()}
         if paused:
             job["closed"]["paused"] = True
@@ -433,6 +457,19 @@ class Lightjob:
         return self.summary(job)
 
     remove_tree = staticmethod(merging.remove_tree)
+
+    def load_jobs(self):
+        loaded = []
+        broken = []
+        for job_id in self.store.job_ids():
+            try:
+                job = self.store.load_job(job_id)
+                if not isinstance(job, dict):
+                    raise ValueError("job.json is not a JSON object")
+                loaded.append((job_id, job))
+            except (LightjobError, OSError, ValueError) as exc:
+                broken.append({"job": job_id, "error": str(exc)})
+        return loaded, {"broken": broken} if broken else {}
 
     def _free_warm(self, job_id):
         warm = self.store.job_dir(str(job_id)) / "warm"
@@ -456,12 +493,12 @@ class Lightjob:
         errors = []
         kept = []
         seen_clones = set()
-        loaded = [(job_id, self.store.load_job(job_id)) for job_id in self.store.job_ids()]
+        loaded, broken = self.load_jobs()
         if clones:
             for job_id, job in loaded:
                 state = self.state(job)
                 paused = (job.get("closed") or {}).get("paused")
-                if state not in ("paid", "closed") or paused or (state == "paid" and job.get("merge_due", False)):
+                if state not in ("paid", "closed") or paused or paid_unmerged(job):
                     record = self.clone_record(job_id)
                     if record is not None:
                         seen_clones.add(os.path.normcase(str(Path(record["path"]).resolve())))
@@ -472,7 +509,7 @@ class Lightjob:
                 continue
             job_dir = self.store.job_dir(job_id)
             targets = [("work", job_dir / "work"), ("warm", job_dir / "warm")]
-            if clones and state == "paid" and not job.get("merge_due", False):
+            if clones and state == "paid" and not paid_unmerged(job):
                 info = self.resume_clone(job, "paid")
                 if (info is not None and info["exists"] and info["dirty"] is False
                         and info["undelivered"] == 0 and not same_path(info["path"], job["repo"])):
@@ -480,6 +517,8 @@ class Lightjob:
                     if key not in seen_clones:
                         seen_clones.add(key)
                         why = unsaved_work(info["path"], [self.store.root, *(other["repo"] for _, other in loaded)])
+                        if broken and why is None:
+                            why = UNREAD_JOB
                         if why:
                             kept.append({"job": job_id, "path": info["path"], "why": why})
                         else:
@@ -524,6 +563,7 @@ class Lightjob:
             "bytes": sum(item["bytes"] for item in pruned),
             "pruned": pruned,
             "errors": errors,
+            **broken,
         }
         if kept:
             result["kept"] = kept
@@ -554,13 +594,18 @@ class Lightjob:
         return self._deliver_dir(job_id, directory, {})
 
     def deliver_clone(self, job_id, clone, notes, evidence=None):
-        job = self._unpaid_job(job_id)
+        job = self._deliverable(job_id)
         path = self._clone(job, clone, "clone")
         head = judge.git(["rev-parse", "HEAD"], cwd=path).stdout.strip()
         if head == job["commit"]:
             raise LightjobError(f"clone {path} has nothing committed: HEAD is the base commit {head}; "
                                 "commit your work, then deliver")
-        dirty = judge.git(["diff", "--name-only", "HEAD"], cwd=path).stdout.splitlines()
+        merge = judge.git(["rev-list", "--merges", "--max-count=1", f"{job['commit']}..{head}"], cwd=path).stdout.strip()
+        if merge:
+            raise LightjobError(f"clone {path} has the merge commit {merge} between the base commit {job['commit']} and "
+                                "HEAD, and git format-patch leaves its changes out; rebase your work onto the base "
+                                "commit, then deliver")
+        dirty = dirty_files(path)
         if dirty:
             more = f" and {len(dirty) - DIRTY_NAMES} more" if len(dirty) > DIRTY_NAMES else ""
             raise LightjobError(f"clone {path} has uncommitted changes to tracked files: "
@@ -587,7 +632,7 @@ class Lightjob:
             write_atomic(out / "gate.log", self.gate_log(run))
             if evidence_path is not None:
                 shutil.copytree(evidence_path, out / "evidence")
-            delivered = self._deliver_dir(job["id"], str(out), {"clone": str(path), "head": head})
+            delivered = self._deliver_dir(job["id"], str(out), {"clone": str(path), "head": head}, job["commit"])
         self._record_clone(job["id"], path, head)
         return delivered
 
@@ -609,7 +654,7 @@ class Lightjob:
             if not record.is_file():
                 continue
             run = read_json(record)
-            if run["clone"] == str(clone) and run["head"] == head:
+            if run["clone"] == str(clone) and run["head"] == head and not run.get("dirty"):
                 return run
         return None
 
@@ -623,6 +668,9 @@ class Lightjob:
     def _deliverable(self, job_id):
         job = self._unpaid_job(job_id)
         self._not_judging(job)
+        head = merged_head(job)
+        if head is not None:
+            raise LightjobError(f"job {job['id']} is already merged at HEAD {head}; post a new job for more work")
         limit = self._max_rounds(job)
         if limit is not None and len(job["deliveries"]) >= limit:
             raise LightjobError(
@@ -631,7 +679,7 @@ class Lightjob:
             )
         return job
 
-    def _deliver_dir(self, job_id, directory, extra):
+    def _deliver_dir(self, job_id, directory, extra, base=None):
         job = self._deliverable(job_id)
         source = Path(_text(directory, "dir")).resolve()
         if not source.is_dir():
@@ -645,7 +693,7 @@ class Lightjob:
         fresh = self.store.job_dir(job["id"]) / "deliveries" / f".new-{secrets.token_hex(4)}"
         try:
             packed = {"sha256": self._pack(source, fresh), "source": str(source), **extra}
-            return self._save_delivery(job["id"], fresh, packed)
+            return self._save_delivery(job["id"], fresh, packed, base)
         except BaseException:
             self.remove_tree(fresh)
             raise
@@ -663,8 +711,12 @@ class Lightjob:
         return digest
 
     @locked
-    def _save_delivery(self, job_id, fresh, fields):
+    def _save_delivery(self, job_id, fresh, fields, base):
         job = self._deliverable(job_id)
+        if base not in (None, job["commit"]):
+            raise LightjobError(f"job {job['id']} moved from base commit {base} to {job['commit']} while the patches "
+                                f"were made; rebase your work onto {job['commit']}, run job_gate with full=true, then "
+                                "deliver")
         n = len(job["deliveries"]) + 1
         target = fresh.with_name(str(n))
         if target.exists():
@@ -882,11 +934,15 @@ class Lightjob:
 
 
     @locked
-    def verdict(self, job_id, passed, reason, answers):
+    def verdict(self, job_id, passed, reason, answers, delivery=None):
         job = self._open_job(job_id)
         self._not_judging(job)
-        delivery = self._latest_delivery(job)
+        given, delivery = delivery, self._latest_delivery(job)
         n = delivery["n"]
+        if given is None:
+            self._not_waiting(job, n)
+        elif type(given) is not int or given != n:
+            raise LightjobError(f"delivery must be {n}, the latest delivery of job {job['id']}, got {given!r}")
         if not isinstance(passed, bool):
             raise LightjobError("pass must be true or false")
         if any(v["delivery"] == n for v in job["verdicts"]):
@@ -942,6 +998,16 @@ class Lightjob:
         if not passed:
             answer["clear_safe"] = True
         return answer
+
+    def _not_waiting(self, job, n):
+        if self.store.report_path(job["id"], n).is_file():
+            return
+        decided = {v["delivery"] for v in job["verdicts"]}
+        waiting = [d["n"] for d in job["deliveries"]
+                   if d["n"] not in decided and self.store.report_path(job["id"], d["n"]).is_file()]
+        if waiting:
+            raise LightjobError(f"delivery {waiting[-1]} of job {job['id']} is judged and has no verdict, but delivery {n} "
+                                f"came after it and is not judged; give delivery ({n}) to record a verdict for it")
 
     @staticmethod
     def _check_evidence_answers(report, answers):
@@ -1014,9 +1080,9 @@ class Lightjob:
         job = self._open_job(job_id)
         self._not_judging(job)
         merges = job.get("merges", [])
-        done = [m for m in merges if m["merged"]]
-        if done:
-            raise LightjobError(f"job {job['id']} is already merged at HEAD {done[0]['head']}; a job is merged once")
+        head = merged_head(job)
+        if head is not None:
+            raise LightjobError(f"job {job['id']} is already merged at HEAD {head}; a job is merged once")
         delivery = self._latest_delivery(job)
         n = delivery["n"]
         if not self._passing(job, delivery):
@@ -1158,15 +1224,16 @@ class Lightjob:
             self._record_clone(job["id"], clone, judge.git_probe(["rev-parse", "HEAD"], clone))
             return {"gate": speed, "commands": rows}
         head = judge.git(["rev-parse", "HEAD"], cwd=clone).stdout.strip()
+        dirty = {"dirty": True} if dirty_files(clone) else {}
         started = now()
         folder = self._gate_folder(job["id"])
         rows, results = self._run_gate(commands, clone, gate.timeout, folder, env)
         write_json(folder / "run.json", {
-            "clone": str(clone), "head": head, "time": started,
+            "clone": str(clone), "head": head, "time": started, **dirty,
             "commands": [{"command": r["command"], "exit_code": r["exit_code"], "seconds": r["seconds"],
                           "log": r["log"]} for r in results]})
         self._record_clone(job["id"], clone, head)
-        answer = {"gate": speed, "commands": rows}
+        answer = {"gate": speed, "commands": rows, **dirty}
         preflight = self._preflight(job, gate, clone, head)
         if preflight is not None:
             answer["preflight"] = preflight
@@ -1179,11 +1246,7 @@ class Lightjob:
         names = judge.git(["--no-optional-locks", "diff", "--name-only", "--no-renames", "-z",
                            job["commit"], "HEAD"], cwd=clone).stdout
         outside = judge.outside_scope([p for p in names.split("\0") if p], gate.scope)
-        diff = judge.git(
-            ["--no-optional-locks", "diff", judge.DIFF_CONTEXT, "--no-color", "--no-ext-diff", "--no-renames",
-             "--src-prefix=a/", "--dst-prefix=b/", job["commit"], "HEAD"],
-            cwd=clone,
-        ).stdout
+        diff = judge.delivery_diff(clone, job["commit"])
         shortcuts = judge.shortcut_hits(diff)
         comments = [] if gate.comments_allowed else judge.comment_hits(diff)
         over_diff = None
@@ -1261,7 +1324,8 @@ class Lightjob:
 
     def status(self, job_id=None):
         if job_id is None:
-            return {"jobs": [self.summary(self.store.load_job(i)) for i in self.store.job_ids()]}
+            loaded, broken = self.load_jobs()
+            return {"jobs": [self.summary(job) for _, job in loaded], **broken}
         job = self.store.load_job(str(job_id))
         reports = []
         for delivery in job["deliveries"]:
@@ -1283,8 +1347,8 @@ class Lightjob:
             raise LightjobError("give job or repo, not both")
         if job_id is None:
             jobs = []
-            for i in self.store.job_ids():
-                job = self.store.load_job(i)
+            loaded, broken = self.load_jobs()
+            for _, job in loaded:
                 if repo is not None and not same_path(job["repo"], repo):
                     continue
                 state = self.state(job)
@@ -1298,7 +1362,7 @@ class Lightjob:
                 if record is not None and not Path(record["path"]).exists():
                     row["clone_missing"] = True
                 jobs.append(row)
-            return {"jobs": jobs, "drafts": self.drafts(repo)}
+            return {"jobs": jobs, "drafts": self.drafts(repo), **broken}
         job = self.store.load_job(str(job_id))
         state = self.state(job)
         versions = self.versions(job)

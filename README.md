@@ -73,21 +73,21 @@ Antigravity:
 | `job_post` | Post a job: pin a spec file in a git repository at a commit, with a bounty. |
 | `job_lint` | Warn about a spec before posting it; changes nothing. |
 | `job_brief` | Show the exact work and rules of a job. |
-| `job_gate` | Run the job's gate in your clone: the fast gate if the spec has fast lines, else the full gate. |
+| `job_gate` | Run the job's gate in your clone: the fast gate if the spec has fast lines, else the full gate. With `full` true it also warns about the lines the judge will flag, and marks a run with uncommitted changes `dirty`; such a run backs no delivery. |
 | `job_inspect` | Read one open item of the latest report whole, or the latest delivery's diff with lines added and removed per file. |
-| `job_deliver` | Deliver a round: from a clone with `notes` (lightjob writes patches, notes and the last full gate's logs), or a directory with patches, notes and logs. |
+| `job_deliver` | Deliver a round: from a clone with `notes` (lightjob writes patches, notes and the last full gate's logs), or a directory with patches, notes and logs. Refused once the job is merged, and for a clone with a merge commit after the base commit. |
 | `job_judge` | Judge the latest delivery in the background, waiting up to `wait` seconds (default 90) for the report; past that it answers state `judging`. |
-| `job_verdict` | Record a pass or fail for the latest delivery. |
+| `job_verdict` | Record a pass or fail for the latest delivery; with `delivery`, only when that is the latest one. Without it, refused while the latest delivery has no report and an earlier one has a report but no verdict. |
 | `job_pay` | Write a payment to the ledger for a job whose latest delivery passed. |
 | `job_merge` | Apply a passed delivery's patches to the repository if the merge commands pass in a clone. |
 | `job_question` | Ask the poster a question about a job. |
 | `job_answer` | Answer a question; with spec and commit, pin a new spec version. |
-| `job_close` | Close a job that is not paid, with a reason; with `paused` true, `job_reopen` can take it up again. |
+| `job_close` | Close a job that is not paid, or a paid job whose merge is due and will not be done, with a reason; with `paused` true, only for a job that is not paid, `job_reopen` can take it up again. |
 | `job_reopen` | Reopen a job that was closed with `paused` true. |
 | `job_note` | Keep a note beside a job of any state; notes are context only, `job_resume` lists the newest five. |
-| `job_resume` | The next action from stored state: with `job`, its open questions and items and who calls which tool next; without, every unfinished job (paused ones too) and every draft linted but not posted, optionally of one `repo`. With `job` it also reports the worker's clone from the last gate or delivery: whether it exists, is dirty, holds undelivered commits or sits in a temporary folder. |
-| `job_status` | List all jobs, or give the full history of one. |
-| `job_prune` | Remove finished judge work directories and, with `clones` true, clean merged worker clones of paid jobs; `dry_run` reports without deleting. |
+| `job_resume` | The next action from stored state: with `job`, its open questions and items and who calls which tool next; without, every unfinished job (paused ones too) and every draft linted but not posted, optionally of one `repo`. With `job` it also reports the worker's clone from the last gate or delivery: whether it exists, is dirty, holds undelivered commits or sits in a temporary folder. Without `job`, jobs whose file cannot be read are under `broken`. |
+| `job_status` | List all jobs, those whose file cannot be read under `broken`, or give the full history of one. |
+| `job_prune` | Remove finished judge work directories and, with `clones` true, clean merged worker clones of paid jobs; `dry_run` reports without deleting. `kept` names the clones that stay because they can hold other work, `broken` the jobs whose file cannot be read; while a job is broken no clone is removed. |
 
 ## Spec format
 
@@ -125,7 +125,7 @@ A line of the `lightjob-gate` block that does not start with one of these option
 
 ## Resuming after a clear
 
-`job_resume` lists the unfinished jobs and drafts, or one job's next step; `job_note` keeps what you learned. Both survive a `/clear`, because they live in the state directory. `python -m lightjob --resume` prints the same list as text without speaking MCP (`--repo <path>` limits it to one repository). A Claude Code `SessionStart` hook with matcher `clear` can run it:
+`job_resume` lists the unfinished jobs and drafts, or one job's next step; `job_note` keeps what you learned. Both survive a `/clear`, because they live in the state directory. `python -m lightjob --resume` prints the same list as text without speaking MCP (`--repo <path>` limits it to one repository), and nothing while a job file cannot be read. A Claude Code `SessionStart` hook with matcher `clear` can run it:
 
 ```
 {"hooks": {"SessionStart": [{"matcher": "clear", "hooks": [{"type": "command", "command": "python -m lightjob --resume"}]}]}}

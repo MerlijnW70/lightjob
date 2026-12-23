@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_fast_prune import Own, own_call
 from test_judge_background import until
 from test_lightjob import GATE_ANSWER, ROOT, git, head_of
-from test_merge import MergeCase
+from test_merge import EXIT_3, MergeCase
 
 SHORT = ["lock", "load_job", "save_job", "unlock"]
 OTHER = {"src/app.py": "def answer():\n    return 41\n"}
@@ -167,6 +167,7 @@ class JobTests(MergeCase):
         return len(self.job_json()["deliveries"]), sorted(p.name for p in self.folder.iterdir())
 
     def test_r1_r2_a_change_starts_from_the_job_that_the_lock_protects(self):
+        self.step(EXIT_3)
         self.before_lock(self.touch)
         (self.app.store.job_dir(self.job) / "warm").mkdir()
         steps = [

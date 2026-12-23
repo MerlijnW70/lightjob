@@ -281,13 +281,13 @@ class ArgumentTests(ResumeCase):
     def test_an_unreadable_job_raises_as_status_does(self):
         (self.base / "state" / "jobs" / self.job / "job.json").write_text("{broken", encoding="utf-8")
         with self.assertRaises(ValueError) as status:
-            self.app.status()
-        with self.assertRaises(ValueError) as listed:
-            self.app.resume()
+            self.app.status(self.job)
         with self.assertRaises(ValueError) as single:
             self.app.resume(self.job)
-        self.assertEqual(str(listed.exception), str(status.exception))
         self.assertEqual(str(single.exception), str(status.exception))
+        broken = [{"job": self.job, "error": str(status.exception)}]
+        self.assertEqual(self.app.status(), {"jobs": [], "broken": broken})
+        self.assertEqual(self.app.resume(), {"jobs": [], "drafts": [], "broken": broken})
 
     def test_the_tool_schema_has_no_required_argument(self):
         schema = TOOL_NAMES["job_resume"]["inputSchema"]

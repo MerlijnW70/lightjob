@@ -26,7 +26,7 @@ TOOLS = [
                 "spec": {"type": "string", "description": "Spec markdown file, absolute or relative to repo."},
                 "repo": {"type": "string", "description": "Path of the git working tree."},
                 "commit": {"type": "string", "description": "Commit sha or ref to pin."},
-                "bounty": {"type": "number", "description": "Amount paid in the ledger on a pass."},
+                "bounty": {"type": "number", "description": "Amount paid in the ledger on a pass, positive and finite."},
                 "title": {"type": "string", "description": "Short title of the job."},
                 "holdout": {"type": "array", "items": {"type": "string"},
                             "description": "Optional hidden validation commands run only during job_judge (never shown in job_brief or run by job_gate)."},
@@ -55,12 +55,14 @@ TOOLS = [
     {
         "name": "job_deliver",
         "description": "Deliver a round: from your clone with notes (lightjob writes patches/, notes.md and "
-                       "gate.log), or a directory with patches/ (git format-patch output), notes.md and logs.",
+                       "gate.log), or a directory with patches/ (git format-patch output), notes.md and logs. "
+                       "Refused once the job is merged, and for a clone with a merge commit after the base commit.",
         "inputSchema": {
             "type": "object",
             "properties": {"job": JOB, "dir": {"type": "string", "description": "The delivery directory."},
                            "clone": {"type": "string", "description": "Your clone, its work committed and "
-                                     "job_gate with full=true run at its HEAD; give notes with it."},
+                                     "job_gate with full=true run at its HEAD without uncommitted changes; give "
+                                     "notes with it."},
                            "notes": {"type": "string", "description": "With clone: the text of notes.md, with a "
                                      "## Deviations section."},
                            "evidence": {"type": "string", "description": "With clone: optional directory whose "
@@ -85,11 +87,15 @@ TOOLS = [
     },
     {
         "name": "job_verdict",
-        "description": "Record a pass or fail for the latest delivery, answering every open item.",
+        "description": "Record a pass or fail for the latest delivery, answering every open item. Give delivery, the "
+                       "round you judged; without it a verdict is refused while the latest delivery has no report "
+                       "and an earlier one has a report but no verdict.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job": JOB,
+                "delivery": {"type": "integer",
+                             "description": "Number of the delivery you judged; refused when it is not the latest."},
                 "pass": {"type": "boolean"},
                 "reason": {"type": "string", "description": "Required for a fail; shown to the worker."},
                 "answers": {
@@ -151,7 +157,9 @@ TOOLS = [
         "name": "job_gate",
         "description": "Run the job's gate in your clone: the fast gate when the spec has fast lines, else the full "
                        "gate; full=true always runs the full gate. Per command the exit code and seconds, and the "
-                       "last 30 output lines of a failing command.",
+                       "last 30 output lines of a failing command. With full=true also dirty when a tracked file "
+                       "has uncommitted changes, and such a run backs no delivery, and preflight with the lines the "
+                       "judge will flag.",
         "inputSchema": {
             "type": "object",
             "properties": {"job": JOB, "dir": {"type": "string", "description": "Your clone of the job's repository."},
@@ -162,8 +170,10 @@ TOOLS = [
     },
     {
         "name": "job_close",
-        "description": "Close a job that is not paid, with a reason; a closed job takes no delivery, judging, "
-                       "verdict, payment or gate run. With paused true the close can be undone by job_reopen.",
+        "description": "Close a job that is not paid, or a paid job whose merge is due and will not be done, with a "
+                       "reason; a closed job takes no delivery, judging, verdict, payment, merge or gate run. A paid "
+                       "job stays paid, job_resume no longer lists it and job_prune leaves its clone alone. With "
+                       "paused true, only for a job that is not paid, the close can be undone by job_reopen.",
         "inputSchema": {
             "type": "object",
             "properties": {"job": JOB, "reason": {"type": "string", "description": "Why the job is closed."},
@@ -239,8 +249,8 @@ TOOLS = [
         "name": "job_resume",
         "description": "The next action from stored state: with job, its state, open questions and items and who "
                        "calls which tool next; without job, every unfinished job, paused jobs included, with its next "
-                       "action, and the drafts linted but not posted, optionally only those of one repo. Changes "
-                       "nothing.",
+                       "action, and the drafts linted but not posted, optionally only those of one repo; jobs whose "
+                       "file cannot be read are under broken. Changes nothing.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -254,7 +264,8 @@ TOOLS = [
     },
     {
         "name": "job_status",
-        "description": "Without job: all jobs with state, rounds and bounty. With job: its full history.",
+        "description": "Without job: all jobs with state, rounds and bounty, and jobs whose file cannot be read "
+                       "under broken. With job: its full history.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -268,8 +279,10 @@ TOOLS = [
     {
         "name": "job_prune",
         "description": "Remove finished judge work/warm directories, and with clones=true also remove clean, "
-                       "fully delivered worker clones of paid merged jobs. With dry_run=true, report what would be "
-                       "removed without deleting anything.",
+                       "fully delivered worker clones of paid merged jobs. A clone that stays because it can hold "
+                       "other work is under kept with the reason, a job whose file cannot be read under broken; "
+                       "while a job is broken no clone is removed. With dry_run=true, report what would be removed "
+                       "without deleting anything.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -362,7 +375,7 @@ def status_answer(status, limit=STATUS_LIMIT):
     if "jobs" in status and "id" not in status:
         jobs = status["jobs"]
         if len(jobs) > limit:
-            return {"jobs": jobs[-limit:], "total": len(jobs), "more": len(jobs) - limit}
+            return {**status, "jobs": jobs[-limit:], "total": len(jobs), "more": len(jobs) - limit}
         return status
     if "id" not in status:
         return status
@@ -452,7 +465,8 @@ def call_tool(app, name, args):
     if name == "job_judge":
         return judge_answer(judge_tool(app, args.get("job"), args.get("wait", WAIT_DEFAULT)))
     if name == "job_verdict":
-        return app.verdict(args.get("job"), args.get("pass"), args.get("reason"), args.get("answers"))
+        return app.verdict(args.get("job"), args.get("pass"), args.get("reason"), args.get("answers"),
+                           args.get("delivery"))
     if name == "job_pay":
         return app.pay(args.get("job"))
     if name == "job_gate":
@@ -499,7 +513,7 @@ def resume_text(app, repo):
     found = app.resume(repo=repo)
     jobs = found["jobs"]
     drafts = found["drafts"]
-    if not jobs and not drafts:
+    if found.get("broken") or (not jobs and not drafts):
         return ""
     lines = []
     for row in jobs:
@@ -538,15 +552,20 @@ def prune_text(app, dry_run=False, clones=False):
     drafts = result.get("drafts", 0)
     errors = result["errors"]
     if dirs == 0 and drafts == 0 and not errors:
-        return f"lightjob: nothing to prune (state {app.store.root}).\n", False
-    verb = "would prune" if dry_run else "pruned"
-    extra = f", {drafts} missing draft(s)" if drafts > 0 else ""
-    lines = [
-        f"lightjob: {verb} {dirs} dir(s) across {result['jobs']} job(s), "
-        f"{result['bytes']} bytes{extra} (state {app.store.root})."
-    ]
+        lines = [f"lightjob: nothing to prune (state {app.store.root})."]
+    else:
+        verb = "would prune" if dry_run else "pruned"
+        extra = f", {drafts} missing draft(s)" if drafts > 0 else ""
+        lines = [
+            f"lightjob: {verb} {dirs} dir(s) across {result['jobs']} job(s), "
+            f"{result['bytes']} bytes{extra} (state {app.store.root})."
+        ]
     for item in errors:
         lines.append(f"error {item['job']} {item['path']}: {item['error']}")
+    for item in result.get("kept", []):
+        lines.append(f"kept {item['job']} {item['path']}: {item['why']}")
+    for item in result.get("broken", []):
+        lines.append(f"broken {item['job']}: {item['error']}")
     return "\n".join(lines) + "\n", bool(errors)
 
 
