@@ -2,7 +2,7 @@ import re
 from pathlib import Path
 
 from . import judge
-from .store import LightjobError, read_json
+from .store import LightjobError, read_json, sha256_file
 
 DIFF_LIMIT = 64 * 1024
 SIGNATURE = re.compile(r"\n-- \n[^\n]*\n\n?\Z")
@@ -130,8 +130,12 @@ def inspect_diff(job, file=None):
     if not job["deliveries"]:
         raise LightjobError(f"job {job['id']} has no delivery yet; a worker delivers with job_deliver")
     delivery = job["deliveries"][-1]
-    patches = sorted((Path(delivery["files"]) / "patches").glob("*.patch"))
-    texts = [p.read_text(encoding="utf-8", errors="replace") for p in patches]
+    found = sha256_file(delivery["tar"]) if Path(delivery["tar"]).is_file() else "missing"
+    if found != delivery["sha256"]:
+        raise LightjobError(f"delivery {delivery['n']} of job {job['id']} was altered: its tar hashes to {found}, "
+                            f"recorded {delivery['sha256']}")
+    texts = [data.decode("utf-8", errors="replace").replace("\r\n", "\n")
+             for _, data in judge.delivered_patches(delivery["tar"])]
     totals = {}
     pieces = []
     for text in texts:

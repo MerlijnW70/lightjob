@@ -1,4 +1,5 @@
 import hashlib
+import math
 import os
 import re
 import shlex
@@ -40,16 +41,19 @@ SHORTCUT_MARKERS = (
     "allow(",
     "noqa",
 )
-PYTHON_SUFFIXES = (".py",)
-C_STYLE_SUFFIXES = (".rs", ".js", ".ts", ".c", ".h", ".cpp", ".go", ".java")
+PYTHON_SUFFIXES = (".py", ".pyi")
+C_STYLE_SUFFIXES = (".rs", ".js", ".ts", ".c", ".h", ".cpp", ".go", ".java", ".tsx", ".jsx", ".mjs", ".cjs", ".cc",
+                    ".hpp", ".cs", ".kt", ".swift")
 PYTHON_COMMENT_PREFIXES = ("#",)
 C_STYLE_COMMENT_PREFIXES = ("//", "///", "//!", "/*")
 DOCSTRING_OPEN = re.compile(r"[rRuU]?(\"\"\"|''')")
 HEADER_START = re.compile(r"(async\s+def|def|class)\s")
 DIFF_CONTEXT = "--unified=1000000"
-SKIP_NAMES = r"(?:skip|skipTest|skipIf|skipUnless|xfail)"
+BINARY_PROBE = 8000
+SKIP_NAMES = r"(?:skip|[sS]kipTest|skip[iI]f|skipUnless|xfail|importorskip)"
 SKIP_CONSTRUCT = re.compile(r"@(?:\w+\.)*" + SKIP_NAMES + r"\b"
                             r"|(?<![\w.])(?<!def )(?:\w+\.)*" + SKIP_NAMES + r"\s*\("
+                            r"|(?<![\w.])(?:\w+\.)*mark\.(?:skip|skipif|xfail)\b"
                             r"|\bt\.Skip(?:Now|f)?\(")
 STRING_LITERAL = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`")
 JUDGE_IDENTITY = ["-c", "user.name=lightjob judge", "-c", "user.email=judge@lightjob.invalid"]
@@ -128,6 +132,34 @@ def git(args, cwd, check=True):
     return proc
 
 
+def git_bytes(args, cwd, check=True):
+    proc = retried(lambda: subprocess.run(
+        ["git", "-c", "core.quotePath=false", "--no-optional-locks", *args],
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        **no_window(),
+    ), lambda: None)
+    if check and proc.returncode != 0:
+        error = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise LightjobError(f"git {' '.join(args)} failed in {cwd}: {error}")
+    return proc
+
+
+def delivery_diff(cwd, base):
+    options = [DIFF_CONTEXT, "--no-color", "--no-ext-diff", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/"]
+    diff = git_bytes(["diff", *options, base, "HEAD"], cwd).stdout
+    rows = git_bytes(["diff", "--numstat", "--no-renames", "-z", base, "HEAD"], cwd).stdout.split(b"\0")
+    for path in [os.fsdecode(row[4:]) for row in rows if row.startswith(b"-\t-\t")]:
+        shown = path.endswith(PYTHON_SUFFIXES + C_STYLE_SUFFIXES)
+        if not shown:
+            blob = git_bytes(["cat-file", "blob", f"HEAD:{path}"], cwd, check=False)
+            shown = blob.returncode == 0 and b"\0" not in blob.stdout[:BINARY_PROBE]
+        if shown:
+            diff += git_bytes(["--literal-pathspecs", "diff", *options, "--text", base, "HEAD", "--", path], cwd).stdout
+    return diff.replace(b"\r\n", b"\n").decode("utf-8", errors="replace")
+
+
 def git_probe(args, cwd):
     try:
         proc = subprocess.run(
@@ -146,12 +178,28 @@ def git_probe(args, cwd):
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
+FENCE_RUN = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)$")
+
+
+def fence_after(line, fence):
+    found = FENCE_RUN.match(line)
+    if found is None:
+        return fence
+    run, rest = found.groups()
+    if fence is None:
+        return run
+    return None if run.startswith(fence) and not rest.strip() else fence
+
+
 def fenced_block(text, name):
     text = text.replace("\r\n", "\n")
-    match = re.search(r"^```" + re.escape(name) + r"[ \t]*\n(.*?)^```[ \t]*$", text, re.M | re.S)
-    if match is None:
-        return None
-    return [line.strip() for line in match.group(1).split("\n") if line.strip()]
+    opening = re.compile(r"^```" + re.escape(name) + r"[ \t]*\n(?=(.*?)^```[ \t]*$)", re.M | re.S)
+    for match in opening.finditer(text):
+        fence = None
+        for line in text[:match.start()].split("\n"):
+            fence = fence_after(line, fence)
+        if fence is None or not fence.startswith("````"):
+            return [line.strip() for line in match.group(1).split("\n") if line.strip()]
 
 
 @dataclass
@@ -201,7 +249,7 @@ def parse_spec(text):
                 spec.timeout = float(value)
             except ValueError:
                 spec.timeout = 0
-            if not spec.timeout > 0:
+            if not 0 < spec.timeout < math.inf:
                 raise LightjobError(f"the gate line {line!r} must give a positive number of seconds")
         elif key == "warm":
             if value.lower() not in ("true", "false"):
@@ -464,24 +512,34 @@ def outside_scope(paths, globs):
     return [p for p in paths if not any(r.match(p) for r in regexes)]
 
 
+HUNK_HEADER = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
 def new_lines(diff):
     path = None
     line_no = 0
-    for line in diff.split("\n"):
-        if line.startswith("+++ "):
+    new_left = 0
+    for line in diff.replace("\r\n", "\n").split("\n"):
+        in_hunk = new_left > 0
+        new_left -= line[:1] in ("+", " ", "")
+        if line.startswith("+++ ") and not in_hunk:
             target = line[4:].rstrip("\t")
             path = target[2:] if target.startswith("b/") else None
         elif line.startswith("@@"):
             found = re.match(r"@@ -\S+ \+(\d+)", line)
             line_no = int(found.group(1)) if found else 0
+            counts = HUNK_HEADER.match(line)
+            new_left = int(counts.group(2) or 1) if counts else 0
             if path is not None:
                 yield path, line_no, None, False
         elif line.startswith("+") and path is not None:
-            yield path, line_no, line[1:], True
+            for piece in line[1:].split("\r"):
+                yield path, line_no, piece, True
             line_no += 1
         elif line.startswith(" "):
             if path is not None:
-                yield path, line_no, line[1:], False
+                for piece in line[1:].split("\r"):
+                    yield path, line_no, piece, False
             line_no += 1
 
 
@@ -491,21 +549,18 @@ def added_lines(diff):
             yield path, line_no, text
 
 
-HUNK_HEADER = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
-
-
 def diff_stats(diff):
     added = 0
     removed = 0
     old_left = 0
     new_left = 0
-    for line in diff.splitlines():
+    for line in diff.replace("\r\n", "\n").split("\n"):
         if old_left > 0 or new_left > 0:
             if line.startswith("+"):
-                added += 1
+                added += len(line.split("\r"))
                 new_left -= 1
             elif line.startswith("-"):
-                removed += 1
+                removed += len(line.split("\r"))
                 old_left -= 1
             elif line.startswith(" "):
                 old_left -= 1
@@ -621,20 +676,35 @@ def comment_hits(diff):
 NO_DEVIATION = ("none", "nodeviations")
 
 
+def is_deviation(text):
+    return re.sub(r"[\W_]+", "", text.lower()) not in NO_DEVIATION
+
+
 def deviation_lines(notes):
     lines = []
-    inside = False
+    level = 0
+    fence = None
     for line in notes.replace("\r\n", "\n").split("\n"):
-        heading = re.match(r"\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$", line)
+        heading = HEADING_LINE.match(line) if fence is None else None
+        fence = fence_after(line, fence)
         indent = len(line) - len(line.lstrip())
         if heading:
-            inside = heading.group(1).strip().lower() == "deviations"
+            depth, title = len(heading.group(1)), heading.group(2).strip()
+            if not 0 < level < depth:
+                level = depth if title.lower() == "deviations" else 0
+                title = ""
+            bare = title != "" and is_deviation(title)
+            if bare:
+                lines.append(title)
             indents = []
-        elif inside and line.strip():
+        elif level and line.strip():
+            if bare:
+                lines.pop()
+                bare = False
             if indents and indent > indents[-1]:
                 lines[-1] += " " + line.strip()
-            elif re.sub(r"[\W_]+", "", line.lower()) not in NO_DEVIATION:
-                lines.append(line.strip())
+            elif is_deviation(line):
+                lines.append(f"{title}: {line.strip()}" if title else line.strip())
                 indents.append(indent)
     return lines
 
@@ -731,21 +801,23 @@ def log_tail(path):
     return "\n".join(Path(path).read_text(encoding="utf-8", errors="replace").splitlines()[-20:])
 
 
-def unpack_delivery(tar_path, dest):
-    patches = []
-    notes = ""
+def delivered_patches(tar_path):
     with tarfile.open(tar_path) as tar:
         members = sorted((m for m in tar.getmembers() if m.isfile()), key=lambda m: m.name)
-        for member in members:
-            name = member.name.replace("\\", "/")
-            data = tar.extractfile(member).read()
-            if name == "notes.md":
-                notes = data.decode("utf-8", errors="replace")
-            elif name.startswith("patches/") and name.endswith(".patch"):
-                target = dest / f"{len(patches):04d}.patch"
-                target.write_bytes(data)
-                patches.append(target)
-    return patches, notes
+        named = [(m.name.replace("\\", "/"), m) for m in members]
+        return [(name, tar.extractfile(m).read()) for name, m in named
+                if name.startswith("patches/") and name.endswith(".patch")]
+
+
+def unpack_delivery(tar_path, dest):
+    patches = []
+    for index, (_, data) in enumerate(delivered_patches(tar_path)):
+        target = dest / f"{index:04d}.patch"
+        target.write_bytes(data)
+        patches.append(target)
+    with tarfile.open(tar_path) as tar:
+        notes = [tar.extractfile(m).read() for m in tar.getmembers() if m.isfile() and m.name == "notes.md"]
+    return patches, notes[-1].decode("utf-8", errors="replace") if notes else ""
 
 
 def git_step(args, cwd, identity=()):
@@ -870,6 +942,7 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root, mut
         paths = [p for p in names.split("\0") if p]
         outside = outside_scope(paths, scope)
         checks["scope"] = {"passed": not outside, "globs": scope, "paths": paths, "outside": outside}
+        diff = delivery_diff(clone, job["commit"])
         results = [
             run_gate_command(cmd, clone, timeout, log_root / f"gate-{i + 1}.log", env)
             for i, cmd in enumerate(commands)
@@ -886,11 +959,6 @@ def judge_delivery(job, delivery, spec_text, work_root, log_root, warm_root, mut
                                  "commands": h_results}
         if passed and gate.repeat:
             checks["repeat"] = repeat_check(commands[-1], clone, timeout, gate.repeat, gate.load, log_root, env)
-        diff = git(
-            ["diff", DIFF_CONTEXT, "--no-color", "--no-ext-diff", "--no-renames",
-             "--src-prefix=a/", "--dst-prefix=b/", job["commit"], "HEAD"],
-            cwd=clone,
-        ).stdout
         if gate.max_diff is not None:
             stats = diff_stats(diff)
             diff_check = {"passed": stats["total"] <= gate.max_diff, "max": gate.max_diff, **stats}
