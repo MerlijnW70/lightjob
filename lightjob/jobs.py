@@ -72,6 +72,22 @@ def same_path(a, b):
     return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
 
 
+def unsaved_work(path, places):
+    clone = Path(os.path.normcase(str(Path(path).resolve())))
+    for place in places:
+        held = Path(os.path.normcase(str(Path(place).resolve())))
+        if clone == held or clone in held.parents:
+            return "holds a job's repository or the state directory"
+    status = judge.git_probe(["status", "--porcelain", "--untracked-files=all", "--", ".",
+                              ":(exclude,glob)**/__pycache__/*.pyc"], path)
+    count = judge.git_probe(["rev-list", "--count", "--all", "--not", "HEAD", "--remotes"], path)
+    if status is None or count is None:
+        return "git could not read it"
+    if status:
+        return "untracked files"
+    return "commits on another branch, tag or stash" if count != "0" else None
+
+
 def _number(value, name):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
         raise LightjobError(f"{name} must be a positive number, got {value!r}")
@@ -411,6 +427,7 @@ class Lightjob:
         started = time.monotonic()
         pruned = []
         errors = []
+        kept = []
         seen_clones = set()
         loaded = [(job_id, self.store.load_job(job_id)) for job_id in self.store.job_ids()]
         if clones:
@@ -435,7 +452,11 @@ class Lightjob:
                     key = os.path.normcase(str(Path(info["path"]).resolve()))
                     if key not in seen_clones:
                         seen_clones.add(key)
-                        targets.append(("clone", Path(info["path"])))
+                        why = unsaved_work(info["path"], [self.store.root, *(other["repo"] for _, other in loaded)])
+                        if why:
+                            kept.append({"job": job_id, "path": info["path"], "why": why})
+                        else:
+                            targets.append(("clone", Path(info["path"])))
             for kind, target in targets:
                 if target.is_dir():
                     pending.append((job_id, kind, target))
@@ -477,6 +498,8 @@ class Lightjob:
             "pruned": pruned,
             "errors": errors,
         }
+        if kept:
+            result["kept"] = kept
         if pruned_drafts:
             result["drafts"] = pruned_drafts
         if remaining:
