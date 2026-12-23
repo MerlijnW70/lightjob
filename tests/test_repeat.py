@@ -6,12 +6,14 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
+from lightjob import judge
 from lightjob.judge import MAX_LOAD, MAX_REPEAT, MIN_REPEAT, parse_spec, repeat_check
 from lightjob.server import judge_answer
 from lightjob.store import LightjobError
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_lightjob import GATE_ANSWER, ROOT, JobCase, git, load_tests, make_spec
+from test_lightjob import GATE_ANSWER, ROOT, JobCase, git, load_tests, make_spec, private_copy
 
 FLAKY = ("python -c \"import pathlib; p = pathlib.Path('count.txt'); n = int(p.read_text()) + 1 if p.exists() "
          "else 1; p.write_text(str(n)); print('run', n); raise SystemExit(1 if n % 3 == 0 else 0)\"")
@@ -156,16 +158,22 @@ class RepeatTimeoutTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_each_run_gets_the_gate_timeout(self):
-        start = time.monotonic()
-        started = []
-        check = repeat_check("python -c \"import time; time.sleep(30)\"", self.base, 2, 2, 1, self.base / "logs",
-                             {}, started)
-        elapsed = time.monotonic() - start
-        self.assertGreaterEqual(elapsed, 3.9)
-        self.assertLess(elapsed, 9)
+        started, limits, clock = [], [], [100.0]
+
+        def run(command, cwd, timeout, log_path, env):
+            limits.append(timeout)
+            clock[0] += 2.5
+            return judge.run_gate_command(command, cwd, timeout, log_path, env)
+
+        own = private_copy(judge)
+        own.time = SimpleNamespace(monotonic=lambda: clock[0])
+        own.run_gate_command = run
+        check = own.repeat_check("python -c \"import time; time.sleep(30)\"", self.base, 2, 2, 1, self.base / "logs",
+                                 {}, started)
+        self.assertEqual(limits, [2, 1.5])
         self.assertEqual((check["passed"], check["runs"], check["failed"]), (False, 2, [1, 2]))
         self.assertGreaterEqual(check["seconds"][0], 1.9)
-        self.assertLess(check["seconds"][1], check["seconds"][0])
+        self.assertGreaterEqual(check["seconds"][1], 1.4)
         self.assertIn("killed after the time limit", check["detail"])
         self.assertTrue(all(proc.poll() is not None for proc in started))
 

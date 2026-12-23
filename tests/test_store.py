@@ -5,11 +5,12 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from lightjob import store
 from lightjob.judge import GIT_ATTEMPTS, GIT_PAUSE, created_paths, denied, retried, undo_failed
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_lightjob import GIT_ENV, git, load_tests
+from test_lightjob import GIT_ENV, git, load_tests, private_copy
 
 REAL_REPLACE = os.replace
 
@@ -27,21 +28,21 @@ class WriteAtomicRetryTests(unittest.TestCase):
         return sorted(p.name for p in self.folder.iterdir() if p.name != "job.json")
 
     def test_a_replace_that_fails_twice_then_succeeds_writes_the_file(self):
-        calls = []
+        calls, pauses = [], []
+        own = private_copy(store)
+        own.time = SimpleNamespace(monotonic=lambda: sum(pauses), sleep=pauses.append)
 
         def flaky(source, target):
-            calls.append(time.monotonic())
+            calls.append(target)
             if len(calls) <= 2:
                 raise PermissionError(13, "The process cannot access the file", str(target))
             REAL_REPLACE(source, target)
 
         self.target.write_bytes(b"old\n")
-        store.write_atomic(self.target, b"new\n", replace=flaky)
+        own.write_atomic(self.target, b"new\n", replace=flaky)
         self.assertEqual(self.target.read_bytes(), b"new\n")
-        self.assertEqual(len(calls), 3)
-        self.assertGreaterEqual(calls[1] - calls[0], 0.009)
-        self.assertGreaterEqual(calls[2] - calls[1], 0.019)
-        self.assertLess(calls[2] - calls[0], 1)
+        self.assertEqual(calls, [self.target] * 3)
+        self.assertEqual(pauses, [0.01, 0.02])
         self.assertEqual(self.leftovers(), [])
 
     def test_a_replace_that_keeps_failing_raises_the_last_error_after_the_limit(self):

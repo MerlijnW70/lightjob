@@ -6,6 +6,8 @@ from unittest import mock
 from lightjob import merging, server
 from lightjob.jobs import Lightjob
 from lightjob.store import LightjobError, write_json
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_lightjob
 
 
 class Own:

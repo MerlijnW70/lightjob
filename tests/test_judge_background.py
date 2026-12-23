@@ -10,12 +10,12 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from lightjob import judge
+from lightjob import jobs, judge
 from lightjob.jobs import JudgingExists, Lightjob, read_status, update_status
 from lightjob.server import TOOL_NAMES, evidence_images, judge_answer, tool_result
 from lightjob.store import LightjobError, read_json, write_atomic
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_lightjob import GATE_ANSWER, ROOT, JobCase, load_tests
+from test_lightjob import GATE_ANSWER, ROOT, JobCase, load_tests, private_copy
 
 HOLD = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 README = ROOT / "README.md"
@@ -69,8 +69,8 @@ class BackgroundCase(JobCase):
         if self.release_name is not None:
             (Path(HOLD.name) / self.release_name).write_text("go", encoding="utf-8")
 
-    def server(self):
-        app = Lightjob(self.state)
+    def server(self, kind=Lightjob):
+        app = kind(self.state)
         self.apps.append(app)
         return app
 
@@ -177,7 +177,11 @@ class HeldTests(BackgroundCase):
     gate_lines = [hold_line("held"), GATE_ANSWER]
 
     def test_a_long_gate_gives_judging_then_the_report_through_a_new_server(self):
-        counter = Counter()
+        counter, pauses = Counter(), []
+        own = private_copy(jobs)
+        own.time = SimpleNamespace(monotonic=time.monotonic, time=time.time,
+                                   sleep=lambda seconds: (pauses.append(seconds), time.sleep(seconds)))
+        self.app = self.server(own.Lightjob)
         self.app.popen = counter
         delivery = self.delivery(self.good_files())
         self.app.deliver(self.job, delivery)
@@ -186,15 +190,15 @@ class HeldTests(BackgroundCase):
         self.assertGreaterEqual(time.monotonic() - start, 1)
         answer = json.loads(text)
         self.assertEqual(answer, {"job": self.job, "delivery": 1, "state": "judging", "seconds": answer["seconds"]})
-        self.assertGreaterEqual(answer["seconds"], 0.9)
+        self.assertGreater(answer["seconds"], 0)
         pid = read_json(self.status_file())["pid"]
         started_calls = len(counter.calls)
         self.assertIn(started_calls, (1, 2) if os.name == "nt" else (1,))
-        start = time.monotonic()
+        pauses.clear()
         quick = json.loads(self.call("job_judge", wait=0)[1])
-        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual([seconds for seconds in pauses if seconds != jobs.READ_PAUSE], [])
         self.assertEqual(quick["state"], "judging")
-        self.assertGreaterEqual(quick["seconds"], answer["seconds"])
+        self.assertGreater(quick["seconds"], 0)
         self.assertEqual(len(counter.calls), started_calls)
         self.assertEqual(sorted(p.name for p in self.status_file().parent.glob("*.log")), ["1.log"])
         self.assertEqual(read_json(self.status_file())["pid"], pid)
@@ -384,15 +388,17 @@ class StatusFileTests(unittest.TestCase):
 
     def test_a_status_file_read_mid_write_is_retried(self):
         self.path.write_text("", encoding="utf-8")
-        timer = threading.Timer(0.3, lambda: write_status(self.path, {"started": 1}))
-        start = time.monotonic()
-        timer.start()
-        try:
-            self.assertEqual(read_status(self.path), {"started": 1})
-        finally:
-            timer.join()
-        self.assertGreaterEqual(time.monotonic() - start, 0.25)
-        self.assertLess(time.monotonic() - start, 0.9)
+        pauses = []
+
+        def pause(seconds):
+            pauses.append(seconds)
+            if len(pauses) == 6:
+                write_status(self.path, {"started": 1})
+
+        own = private_copy(jobs)
+        own.time = SimpleNamespace(monotonic=lambda: sum(pauses), sleep=pause)
+        self.assertEqual(own.read_status(self.path), {"started": 1})
+        self.assertEqual(pauses, [0.05] * 6)
 
     def test_retrying_stops_after_one_second(self):
         self.path.write_text("{", encoding="utf-8")

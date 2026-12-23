@@ -14,7 +14,7 @@ from lightjob.store import LightjobError, Store, read_json, write_json
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_deliver_clone import PASS, CloneCase
-from test_lightjob import FENCE, GATE_ANSWER, JobCase, make_spec
+from test_lightjob import FENCE, GATE_ANSWER, JobCase, make_spec, name_owner
 
 
 class VerdictAndFastSkipTests(CloneCase):
@@ -170,6 +170,7 @@ class AuditCloneTests(CloneCase):
             self.app.verdict(jid, True, "", [])
             self.app.pay(jid)
             if merge:
+                name_owner(self.repo)
                 self.app.merge(jid)
         finish(self.job, True)
         spec_rel = self.app.store.load_job(self.job)["spec"]["rel"]

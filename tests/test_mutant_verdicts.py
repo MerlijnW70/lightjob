@@ -1,5 +1,4 @@
 import hashlib
-import importlib.util
 import os
 import sys
 import tempfile
@@ -14,7 +13,7 @@ import pytest
 from lightjob import cargomutants, mutants, mutharness
 from lightjob.judge import GateSpec
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_lightjob import load_tests
+from test_lightjob import load_tests, private_copy
 
 UNITTEST_GATE = "python -m unittest discover -s tests"
 PYTEST_GATE = f'"{sys.executable}" -m pytest -q tests'
@@ -72,12 +71,6 @@ class Ended(Exception):
 
 class Exited(Exception):
     pass
-
-
-def private_copy(module):
-    copy = importlib.util.module_from_spec(module.__spec__)
-    module.__spec__.loader.exec_module(copy)
-    return copy
 
 
 def ran(seconds, tests=None, **more):

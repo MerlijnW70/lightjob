@@ -12,7 +12,7 @@ from lightjob.jobs import Lightjob
 from lightjob.server import main, prune_text
 from lightjob.store import LightjobError
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_lightjob import JobCase, ROOT, git
+from test_lightjob import JobCase, ROOT, git, name_owner
 
 
 def populate(path, size):
@@ -189,6 +189,7 @@ class PruneTests(JobCase):
         self.app.verdict(job_id, True, "ok", [])
         self.app.pay(job_id)
         if merge:
+            name_owner(self.repo)
             self.app.merge(job_id)
 
     def test_prune_clones_removes_only_clean_merged_worker_clones(self):

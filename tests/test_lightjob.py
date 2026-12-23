@@ -1,4 +1,5 @@
 import ast
+import importlib.util
 import io
 import json
 import os
@@ -107,7 +108,20 @@ def load_tests(loader, tests, pattern):
     return suite
 
 
+def write_git_config(path):
+    autocrlf = subprocess.run(["git", "config", "--global", "--includes", "--get", "core.autocrlf"],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    text = "[user]\n\tuseConfigOnly = true\n"
+    if autocrlf.returncode == 0:
+        text += f"[core]\n\tautocrlf = {autocrlf.stdout.strip()}\n"
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
+
 ROOT = Path(__file__).resolve().parents[1]
+tempfile.tempdir = os.path.realpath(tempfile.gettempdir())
+CACHE_ROOT = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+os.environ["GIT_CONFIG_GLOBAL"] = write_git_config(Path(CACHE_ROOT.name) / "gitconfig")
 GIT_ENV = {
     **os.environ,
     "GIT_AUTHOR_NAME": "Test Author",
@@ -152,7 +166,17 @@ def git(args, cwd):
     return proc.stdout.strip()
 
 
-CACHE_ROOT = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+def name_owner(repo):
+    with open(repo / ".git" / "config", "a", encoding="utf-8") as config:
+        config.write("[user]\n\tname = Repo Owner\n\temail = owner@example.invalid\n")
+
+
+def private_copy(module):
+    copy = importlib.util.module_from_spec(module.__spec__)
+    module.__spec__.loader.exec_module(copy)
+    return copy
+
+
 CACHE = {}
 CACHE_LOCKS = {}
 CACHE_LOCK = threading.Lock()

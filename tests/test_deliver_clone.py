@@ -9,7 +9,7 @@ from pathlib import Path
 from lightjob.server import TOOL_NAMES, tool_result
 from lightjob.store import LightjobError, read_json
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_lightjob import GATE_ANSWER, JobCase, git, load_tests
+from test_lightjob import GATE_ANSWER, JobCase, git, load_tests, name_owner
 
 PASS = "python -c \"pass\""
 STAMP = "python -c \"import sys; sys.stdout.write(open('stamp.txt').read())\""
@@ -368,6 +368,7 @@ class GateLogTests(GateLogCase):
         self.assertTrue(report["passed"], report)
         self.app.verdict(jid, True, "ok", [])
         self.app.pay(jid)
+        name_owner(self.repo)
         merged = self.app.merge(jid)
         self.assertTrue(merged["merged"], merged)
         self.assertEqual((self.repo / "src" / "data.bin").read_bytes(), b"\x00\x01\xff\xfe")

@@ -18,7 +18,7 @@ from lightjob.server import tool_result
 from lightjob.store import LightjobError, read_json, sha256_file
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_lightjob import (FENCE, GATE_ANSWER, JobCase, build_delivery, build_template, cached, git, head_of,
-                           load_tests, make_spec)
+                           load_tests, make_spec, name_owner)
 
 EMPTY_BLOCK = "the ```lightjob-merge block holds no command"
 STEP = ("python -c \"import subprocess as s, pathlib as p; "
@@ -167,8 +167,7 @@ class MergeCase(JobCase):
         return commit, head, job, report["checks"]
 
     def prepare(self, base):
-        with open(base / "origin" / ".git" / "config", "a", encoding="utf-8") as config:
-            config.write("[user]\n\tname = Repo Owner\n\temail = owner@example.invalid\n")
+        name_owner(base / "origin")
         (base / "origin" / ".git" / "step.py").write_text(ANSWER_STEP, encoding="utf-8")
 
     def good_files(self):

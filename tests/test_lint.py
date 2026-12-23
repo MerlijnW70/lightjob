@@ -2,7 +2,6 @@ import json
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -715,8 +714,17 @@ class SpecRowsTests(unittest.TestCase):
                          [(1, "a", False), (2, "```x", True), (3, "b", True), (4, "```", True), (5, "c", False)])
 
 
+COUNTED_LINT = """import json, sys
+from lightjob.jobs import Lightjob
+programs = []
+sys.addaudithook(lambda event, args: programs.append(args[0]) if event == "subprocess.Popen" else None)
+found = Lightjob(sys.argv[1]).lint(*sys.argv[2:])
+print(json.dumps([len(programs), [w["files"] for w in found]]))
+"""
+
+
 class LargeRepoTests(unittest.TestCase):
-    def test_five_thousand_files_lint_within_five_seconds(self):
+    def test_five_thousand_files_lint_with_few_programs(self):
         folder = Path(tempfile.mkdtemp())
         repo = folder / "repo"
         repo.mkdir()
@@ -734,10 +742,13 @@ class LargeRepoTests(unittest.TestCase):
                        check=True, capture_output=True)
         (repo / "docs").mkdir()
         (repo / "docs" / "spec.md").write_bytes(spec)
-        started = time.monotonic()
-        found = Lightjob(folder / "state").lint(SPEC, str(repo), "refs/heads/main")
-        self.assertLess(time.monotonic() - started, 5)
-        self.assertEqual([w["files"] for w in found], [["tests/test_wide.py"]])
+        done = subprocess.run([sys.executable, "-c", COUNTED_LINT, str(folder / "state"), SPEC, str(repo),
+                               "refs/heads/main"], cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        programs, files = json.loads(done.stdout)
+        self.assertIn(programs, range(1, 11))
+        self.assertEqual(files, [["tests/test_wide.py"]])
 
 
 class PostWarningTests(unittest.TestCase):

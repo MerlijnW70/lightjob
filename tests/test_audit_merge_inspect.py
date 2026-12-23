@@ -1,12 +1,16 @@
+import errno
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from lightjob import inspecting, merging
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_fast_prune import Own
 
 
 def completed(returncode=0, stdout=b"", stderr=b""):
@@ -72,10 +76,12 @@ class RemoveTreeTests(unittest.TestCase):
             else:
                 os.chmod(item, 0o444)
                 os.chmod(root, 0o555)
+            denied = mock.Mock(side_effect=PermissionError(errno.EACCES, "denied chmod"))
             try:
-                with mock.patch("lightjob.merging.os.chmod", side_effect=PermissionError("denied chmod")):
+                with mock.patch("lightjob.merging.os", Own(os, chmod=denied)):
                     result = merging.remove_tree(root)
-                self.assertEqual(result, f"cannot remove {root}: denied chmod")
+                self.assertTrue(result.startswith(f"cannot remove {root}: "), result)
+                self.assertIn("denied chmod", result)
             finally:
                 if os.name != "nt":
                     os.chmod(root, stat.S_IRWXU)
