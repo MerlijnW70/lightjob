@@ -114,15 +114,13 @@ class StartupTests(unittest.TestCase):
         own.cover_groups = lambda ids, n: [ids[index::len(covers)] for index in range(len(covers))]
         return own.parallel_cover([], [], "auto", Path("work"), "clone", {}, 60, "logs")
 
-    def test_startup_is_the_largest_time_outside_the_tests(self):
-        def listed(seconds):
-            return ran(seconds, outcome={"tests": ["a", "b", "c"]})
-
-        first, second = ran(5.0, timed(a=1.0, c=0.5)), ran(4.0, timed(b=3.0))
-        self.assertEqual(self.cover(listed(1.0), first, second)["startup"], 3.5)
-        self.assertEqual(self.cover(listed(1.0), second, first)["startup"], 3.5)
-        self.assertEqual(self.cover(listed(4.5), first, second)["startup"], 4.5)
-        self.assertEqual(self.cover(listed(0.0), ran(1.0, timed(a=2.0)), ran(1.0, timed(b=1.5)))["startup"], 0)
+    def test_startup_adds_the_time_outside_the_tests_of_every_group(self):
+        listed = ran(1.0, outcome={"tests": ["a", "b", "c", "d", "e"]})
+        slow = [ran(4.5, timed(a=1.0, e=0.5)), ran(5.0, timed(b=2.0)), ran(3.0, timed(c=0.0))]
+        self.assertEqual(self.cover(listed, *slow)["startup"], 7)
+        self.assertEqual(self.cover(listed, *slow, ran(0.75, timed(d=0.25)))["startup"], 7)
+        self.assertEqual(self.cover(listed, ran(1.0, timed(a=2.0)), *slow[1:])["startup"], 5)
+        self.assertEqual(self.cover(listed, ran(1.0, timed(a=2.0)))["startup"], 1)
 
     def test_startup_without_tests_and_without_coverage(self):
         empty = self.cover(ran(1.5, outcome={"tests": []}))
@@ -263,9 +261,9 @@ class PytestClockTests(CloneCase):
 
 
 class CargoContextTests(CloneCase):
-    def test_every_rust_source_and_manifest_counts(self):
-        files = ("Cargo.toml", "Cargo.lock", "src/lib.rs", "tests/it.rs", "crates/a/Cargo.toml", "crates/a/Cargo.lock",
-                 "crates/a/src/lib.rs")
+    def test_every_rust_source_and_manifest_outside_build_folders_counts(self):
+        files = ("Cargo.toml", "Cargo.lock", "src/lib.rs", "src/target/mod.rs", "tests/it.rs", "crates/a/Cargo.toml",
+                 "crates/a/Cargo.lock", "crates/a/src/lib.rs", "fuzz/Cargo.toml")
         for rel in files:
             self.write(rel, "one\n")
         seen = [cargomutants.context_sha(self.clone, "27", ["-a"]), cargomutants.context_sha(self.clone, "28", ["-a"]),
@@ -275,8 +273,9 @@ class CargoContextTests(CloneCase):
             seen.append(cargomutants.context_sha(self.clone, "27", ["-a"]))
         (self.clone / "crates/a").rename(self.clone / "crates/b")
         seen.append(cargomutants.context_sha(self.clone, "27", ["-a"]))
-        self.assertEqual(len(set(seen)), 11)
-        for rel in ("target/a.rs", "crates/b/target/Cargo.toml", ".cargo/a.rs", "notes.txt", "src/lib.rs.txt"):
+        self.assertEqual(len(set(seen)), 13)
+        for rel in ("target/debug/build/x.rs", "fuzz/target/x.rs", "crates/b/target/Cargo.toml", ".cargo/a.rs",
+                    "notes.txt", "src/lib.rs.txt"):
             self.write(rel, "one\n")
         self.assertEqual(cargomutants.context_sha(self.clone, "27", ["-a"]), seen[-1])
 

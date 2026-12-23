@@ -49,8 +49,12 @@ def is_cargo_file(rel):
     return rel.endswith(".rs") or rel.split("/")[-1] in ("Cargo.toml", "Cargo.lock")
 
 
+def is_build_dir(name, beside):
+    return name == "target" and "Cargo.toml" in beside
+
+
 def context_sha(clone, version, extra):
-    return mutants.files_sha(f"v:{version}\na:{' '.join(extra)}\n", clone, {"target"}, is_cargo_file)
+    return mutants.files_sha(f"v:{version}\na:{' '.join(extra)}\n", clone, is_build_dir, is_cargo_file)
 
 
 def file_key(clone, rel, ctx):

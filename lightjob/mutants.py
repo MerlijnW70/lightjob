@@ -416,8 +416,8 @@ def merge_coverage(outcomes, ids):
 
 
 def startup_seconds(listed, runs):
-    return max([listed["seconds"], *(run["seconds"] - sum(test["seconds"] for test in run["outcome"]["tests"])
-                                    for run in runs)])
+    outside = [run["seconds"] - sum(test["seconds"] for test in run["outcome"]["tests"]) for run in runs]
+    return listed["seconds"] + sum(max(0, seconds - listed["seconds"]) for seconds in outside)
 
 
 def parallel_cover(argv, targets, tracer, folder, clone, run_env, limit, log_root, python=None, runner="unittest"):
@@ -484,12 +484,16 @@ def is_test_file(rel):
     return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
 
 
+def skip_dir(name, beside):
+    return name in SKIP_DIRS
+
+
 def files_sha(seed, clone, skip, wanted):
     h = hashlib.sha256(seed.encode("utf-8"))
     root = Path(clone)
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in skip]
+        dirnames[:] = [d for d in dirnames if not d.startswith(".") and not skip(d, filenames)]
         for name in filenames:
             path = Path(dirpath) / name
             rel = path.relative_to(root).as_posix()
@@ -501,11 +505,11 @@ def files_sha(seed, clone, skip, wanted):
 
 
 def test_context(clone, runner, argv):
-    return files_sha(f"{runner}\0{json.dumps(list(argv))}\0", clone, SKIP_DIRS, is_test_file)
+    return files_sha(f"{runner}\0{json.dumps(list(argv))}\0", clone, skip_dir, is_test_file)
 
 
 def source_context(clone, runner, argv):
-    return files_sha(test_context(clone, runner, argv), clone, SKIP_DIRS, lambda rel: rel.endswith(".py"))
+    return files_sha(test_context(clone, runner, argv), clone, skip_dir, lambda rel: rel.endswith(".py"))
 
 
 def load_cache(cache_path):
