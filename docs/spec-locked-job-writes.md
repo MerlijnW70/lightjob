@@ -13,7 +13,7 @@ R6: When the ledger already holds a payment with the same `job` and `delivery_sh
 R7: In `lightjob/store.py`, `lock` writes a random token into the lock file and on exit removes the file only while it still holds that token. A waiter removes a lock older than `stale` only while it holds a second file `.<name>.lock.break`, created with `O_CREAT | O_EXCL`, and only when the lock is still older than `stale` at that time; a `.break` file older than `stale` is itself removed. `LOCK_TIMEOUT_SECONDS` becomes 75, more than `LOCK_STALE_SECONDS`.
 R8: `Store.load_job` and `Store.load_ledger` retry when the file cannot be opened for lack of permission, for as long as an atomic write retries its replace, because Windows refuses to open a file while it is being replaced.
 R9: In `run_judging`, an `OSError` while writing one heartbeat does not end the heartbeat thread; the next beat writes again.
-R10: In `tests/test_fast_prune.py` and `tests/test_compact_resume_prune.py`, the tests that give `prune` a clock replace the name `time` in `lightjob.jobs` with a stand-in object, not the function `time.monotonic` of the whole process, which tests in parallel threads also read. Their assertions stay.
+R10: In `tests/test_fast_prune.py`, `tests/test_compact_resume_prune.py` and `tests/test_no_window.py`, no test changes what other threads see of a shared module or class such as `os`, `shutil`, `subprocess`, `sys`, `time` or `pathlib.Path`, because the full suite runs other tests in parallel threads of the same process. A test replaces the name in the `lightjob` module it tests with a stand-in object, and the stand-in, or a replaced method, gives its own values only to the thread of that test and the real ones to every other thread. Their assertions stay.
 R11: Add `tests/test_locked_job_writes.py` with a test for each of R1 to R9 and E1 to E5. No assertion of an existing test is removed or loosened.
 
 ## Edge cases
@@ -46,6 +46,7 @@ lightjob/jobs.py
 tests/test_locked_job_writes.py
 tests/test_fast_prune.py
 tests/test_compact_resume_prune.py
+tests/test_no_window.py
 ```
 
 ```lightjob-gate
@@ -53,7 +54,7 @@ timeout: 600
 warm: true
 mutants: 8
 mutants-budget: 180
-max-diff: 500
+max-diff: 600
 fast: python -m unittest tests.test_locked_job_writes tests.test_store tests.test_audit_core tests.test_question tests.test_deliver_clone tests.test_merge tests.test_judge_background -q
 python -m compileall -q lightjob tests
 python -m unittest discover -s tests -q
