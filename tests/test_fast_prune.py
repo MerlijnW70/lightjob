@@ -1,4 +1,4 @@
-import json, os, queue, stat, tempfile, threading, time, unittest
+import json, os, queue, shutil, stat, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -8,12 +8,18 @@ from lightjob.jobs import Lightjob
 from lightjob.store import LightjobError, write_json
 
 
-class OwnTime:
-    def __init__(self, **own):
-        self.own, self.thread = own, threading.get_ident()
+class Own:
+    def __init__(self, real, **own):
+        self.real, self.own, self.thread = real, own, threading.get_ident()
 
     def __getattr__(self, name):
-        return self.own[name] if name in self.own and threading.get_ident() == self.thread else getattr(time, name)
+        mine = name in self.own and threading.get_ident() == self.thread
+        return self.own[name] if mine else getattr(self.real, name)
+
+
+def own_call(real, own):
+    thread = threading.get_ident()
+    return lambda *args, **kwargs: (own if threading.get_ident() == thread else real)(*args, **kwargs)
 
 
 def fake_entry(path, *, is_dir=False, is_file=False, is_link=False, size=0, fail_stat=False):
@@ -35,16 +41,17 @@ class FastPruneUnitTests(unittest.TestCase):
     def test_long_path_windows_and_posix(self):
         sample = Path("a/b")
         sample_str = str(sample)
-        with mock.patch("lightjob.merging.os.name", "posix"):
+        with mock.patch("lightjob.merging.os", Own(os, name="posix")):
             self.assertEqual(merging.long_path(sample), sample_str)
             self.assertEqual(merging.long_path("\\\\server\\share\\x"), "\\\\server\\share\\x")
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "sub"
             expected = "\\\\?\\" + os.path.realpath(str(target))
-            with mock.patch("lightjob.merging.os.name", "nt"):
+            with mock.patch("lightjob.merging.os", Own(os, name="nt")):
                 self.assertEqual(merging.long_path("\\\\?\\C:\\keep"), "\\\\?\\C:\\keep")
                 self.assertEqual(merging.long_path("\\\\?\\UNC\\srv\\sh"), "\\\\?\\UNC\\srv\\sh")
-                with mock.patch("lightjob.merging.os.path.realpath", return_value="\\\\srv\\share\\sub"):
+                unc = Own(os.path, realpath=lambda raw: "\\\\srv\\share\\sub")
+                with mock.patch("lightjob.merging.os", Own(os, name="nt", path=unc)):
                     self.assertEqual(merging.long_path("\\\\srv\\share\\sub"), "\\\\?\\UNC\\srv\\share\\sub")
                 self.assertEqual(merging.long_path(target), expected)
 
@@ -69,7 +76,7 @@ class FastPruneUnitTests(unittest.TestCase):
             "root/sub": [fake_entry("root/sub/in", is_file=True, size=8)],
         }
         scan = lambda p: mock.MagicMock(__enter__=lambda s: iter(entries[p]), __exit__=lambda *a: False)
-        with mock.patch("lightjob.merging.os.scandir", side_effect=scan):
+        with mock.patch("lightjob.merging.os", Own(os, scandir=scan)):
             self.assertEqual(merging.tree_bytes("root"), 20)
 
     def test_remove_tree_py311_and_non_permission_error(self):
@@ -79,15 +86,16 @@ class FastPruneUnitTests(unittest.TestCase):
             self.assertEqual(("onerror" in kwargs, "onexc" in kwargs), (True, False))
             kwargs["onerror"](called.append, "ro", (PermissionError, PermissionError("ro"), None))
 
-        with mock.patch.object(merging.sys, "version_info", (3, 11, 9)), \
-             mock.patch("lightjob.merging.shutil.rmtree", side_effect=fake_rmtree), \
-             mock.patch("lightjob.merging.os.chmod") as chmod_mock:
+        chmod_mock = mock.Mock()
+        with mock.patch("lightjob.merging.sys", Own(sys, version_info=(3, 11, 9))), \
+             mock.patch("lightjob.merging.shutil", Own(shutil, rmtree=fake_rmtree)), \
+             mock.patch("lightjob.merging.os", Own(os, chmod=chmod_mock)):
             self.assertIsNone(merging.remove_tree("demo"))
         chmod_mock.assert_called_once_with("ro", stat.S_IWUSR)
         self.assertEqual(called, ["ro"])
-        with mock.patch("lightjob.merging.shutil.rmtree",
-                        side_effect=lambda p, **k: k["onexc"](lambda t: None, "t", FileNotFoundError("gone"))), \
-             mock.patch("lightjob.merging.os.chmod") as chmod_mock:
+        chmod_mock = mock.Mock()
+        gone = Own(shutil, rmtree=lambda p, **k: k["onexc"](lambda t: None, "t", FileNotFoundError("gone")))
+        with mock.patch("lightjob.merging.shutil", gone), mock.patch("lightjob.merging.os", Own(os, chmod=chmod_mock)):
             self.assertEqual(merging.remove_tree("demo"), "cannot remove demo: gone")
         chmod_mock.assert_not_called()
 
@@ -110,7 +118,7 @@ class FastPruneUnitTests(unittest.TestCase):
                 with self.assertRaisesRegex(LightjobError, "budget must be a positive number"):
                     app.prune(budget=bad)
             ticks = iter([100.0, 100.5, 105.0])
-            with mock.patch("lightjob.jobs.time", OwnTime(monotonic=lambda: next(ticks))):
+            with mock.patch("lightjob.jobs.time", Own(time, monotonic=lambda: next(ticks))):
                 partial = app.prune(budget=5)
             self.assertEqual((partial["dirs"], partial["bytes"], partial["stopped"], partial["remaining"]), (1, 10, True, 2))
             done = app.prune(budget=60)
@@ -118,7 +126,8 @@ class FastPruneUnitTests(unittest.TestCase):
             warm = app.store.job_dir("3") / "warm"
             warm.mkdir(parents=True)
             (warm / "data.bin").write_bytes(b"abcdef")
-            with mock.patch("lightjob.jobs.merging.tree_bytes", wraps=merging.tree_bytes) as tb_mock:
+            tb_mock = mock.Mock(wraps=merging.tree_bytes)
+            with mock.patch("lightjob.jobs.merging", Own(merging, tree_bytes=tb_mock)):
                 self.assertEqual(app._free_warm("3"), {"freed_bytes": 6})
             tb_mock.assert_called_once_with(warm)
 

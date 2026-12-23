@@ -2,14 +2,13 @@ import os, sys, tempfile, time, unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 from lightjob import jobs, store
 from lightjob.jobs import Lightjob, read_status
 from lightjob.store import LightjobError, Store, write_json
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_fast_prune import OwnTime
+from test_fast_prune import Own, own_call
 from test_judge_background import until
 from test_lightjob import GATE_ANSWER, ROOT, git, head_of
 from test_merge import MergeCase
@@ -74,7 +73,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(list(self.root.iterdir()), [self.lock])
         os.utime(self.lock, (1000, 1000))
         for now, old in ((1060, False), (1060.5, True)):
-            with mock.patch("lightjob.store.time", OwnTime(time=lambda: now)):
+            with mock.patch("lightjob.store.time", Own(time, time=lambda: now)):
                 self.assertIs(store.older(self.lock, 60), old)
         self.assertIs(store.older(self.guard, 60), False)
 
@@ -98,7 +97,7 @@ class StoreTests(unittest.TestCase):
                 denied.append(path.name)
                 raise PermissionError(13, "in use", str(path))
             return real(path)
-        own = OwnTime(monotonic=lambda: clock[0], sleep=lambda seconds: clock.append(clock.pop() + seconds))
+        own = Own(time, monotonic=lambda: clock[0], sleep=lambda seconds: clock.append(clock.pop() + seconds))
         with mock.patch("lightjob.store.read_json", read), mock.patch("lightjob.store.time", own):
             self.assertEqual((self.store.load_job("1"), self.store.load_ledger()), ({"id": "1"}, {"payments": [1]}))
             denied += ["job.json", "ledger.json"]
@@ -243,7 +242,7 @@ class JobTests(MergeCase):
     def test_r4_a_delivery_is_built_beside_its_folder_and_renamed_under_the_lock(self):
         built = []
         self.before_lock(lambda: built.extend(sorted(self.folder.glob(".new-*/*"))))
-        rename = self.recorded("rename", jobs.replace_with_retry)
+        rename = own_call(jobs.replace_with_retry, self.recorded("rename", jobs.replace_with_retry))
         with mock.patch("lightjob.jobs.replace_with_retry", rename):
             delivery = self.deliver()
         self.assertEqual(self.events, ["load_job", "lock", "load_job", "rename", "save_job", "unlock"])
@@ -278,13 +277,7 @@ class JobTests(MergeCase):
     def test_e3_a_failed_tar_leaves_no_folder_and_no_number(self):
         self.job = self.app.post("docs/spec.md", str(self.repo), self.commit, 1, "second")["id"]
         self.folder = self.app.store.job_dir(self.job) / "deliveries"
-        real = jobs.tarfile.open
-
-        def broken(path, mode):
-            if self.folder in Path(path).parents:
-                raise FULL
-            return real(path, mode)
-        with mock.patch("lightjob.jobs.tarfile", SimpleNamespace(open=broken)):
+        with mock.patch("lightjob.jobs.tarfile", Own(jobs.tarfile, open=mock.Mock(side_effect=FULL))):
             self.assertRaisesRegex(OSError, "disk full", self.deliver)
         self.assertEqual(self.delivered(), (0, []))
         self.assertEqual((self.deliver()["n"], self.delivered()), (1, (1, ["1"])))

@@ -1,11 +1,14 @@
 import ast
 import os
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from lightjob import judge, merging
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_fast_prune import Own
 
 
 ROOT = Path(__file__).resolve().parent.parent / "lightjob"
@@ -13,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent / "lightjob"
 
 class NoWindowTests(unittest.TestCase):
     def test_helpers_on_windows_and_posix(self):
-        with mock.patch.object(judge.os, "name", "posix"):
+        with mock.patch("lightjob.judge.os", Own(os, name="posix")):
             self.assertEqual(judge.no_window(), {})
             self.assertEqual(judge.group_options(), {"start_new_session": True})
         if os.name == "nt":
@@ -46,10 +49,10 @@ class NoWindowTests(unittest.TestCase):
             seen.append(kwargs.get("creationflags", 0))
             return subprocess.CompletedProcess(args[0], 0, stdout="", stderr="")
 
-        with mock.patch.object(judge.subprocess, "run", side_effect=fake_run):
+        with mock.patch("lightjob.judge.subprocess", Own(subprocess, run=fake_run)):
             judge.git(["status"], cwd=ROOT.parent)
             judge.git_probe(["status"], cwd=ROOT.parent)
-        with mock.patch.object(merging.subprocess, "run", side_effect=fake_run):
+        with mock.patch("lightjob.merging.subprocess", Own(subprocess, run=fake_run)):
             merging.run_git(["status"], cwd=ROOT.parent)
         self.assertEqual(len(seen), 3)
         for flags in seen:

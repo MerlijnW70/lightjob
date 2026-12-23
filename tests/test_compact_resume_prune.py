@@ -1,5 +1,6 @@
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -9,7 +10,7 @@ from lightjob.store import write_atomic
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_drafts_pause import DraftCase
-from test_fast_prune import OwnTime
+from test_fast_prune import Own, own_call
 
 
 def plant_draft(folder, name, value, raw=None):
@@ -126,13 +127,13 @@ class PruneDraftsTests(DraftCase):
                 raise OSError("busy")
             return real_unlink(path_self, *args, **kwargs)
 
-        with mock.patch.object(Path, "unlink", autospec=True, side_effect=flaky):
+        with mock.patch.object(Path, "unlink", own_call(real_unlink, flaky)):
             partial = self.app.prune()
         self.assertEqual(partial["drafts"], 1)
         self.assertEqual(partial["errors"], [{"job": "draft", "path": str(m1), "error": "busy"}])
         self.assertTrue(m1.is_file() and not m2.exists())
 
-        with mock.patch.object(Path, "unlink", autospec=True, side_effect=OSError("locked")):
+        with mock.patch.object(Path, "unlink", own_call(Path.unlink, mock.Mock(side_effect=OSError("locked")))):
             failed_only = self.app.prune()
         self.assertNotIn("drafts", failed_only)
         self.assertEqual(failed_only["errors"], [{"job": "draft", "path": str(m1), "error": "locked"}])
@@ -142,7 +143,7 @@ class PruneDraftsTests(DraftCase):
         work.mkdir(parents=True)
         (work / "a.bin").write_bytes(b"abc")
         ticks = iter([0.0])
-        with mock.patch("lightjob.jobs.time", OwnTime(monotonic=lambda: next(ticks, 5.0))):
+        with mock.patch("lightjob.jobs.time", Own(time, monotonic=lambda: next(ticks, 5.0))):
             stopped = self.app.prune(budget=1.0)
         self.assertEqual((stopped["stopped"], stopped["remaining"]), (True, 1))
         self.assertNotIn("drafts", stopped)
@@ -174,6 +175,6 @@ class PruneDraftsTests(DraftCase):
         self.assertEqual(prune_text(self.app, dry_run=False),
                          (f"lightjob: pruned 1 dir(s) across 1 job(s), 5 bytes, 1 missing draft(s) (state {root}).\n", False))
         plant_draft(self.drafts_dir(), "a.json", self.draft(self.repo, "gone1.md", "2030Z"))
-        with mock.patch.object(Path, "unlink", autospec=True, side_effect=OSError("locked")):
+        with mock.patch.object(Path, "unlink", own_call(Path.unlink, mock.Mock(side_effect=OSError("locked")))):
             self.assertEqual(prune_text(self.app, dry_run=False),
                              (f"lightjob: pruned 0 dir(s) across 0 job(s), 0 bytes (state {root}).\nerror draft {m1}: locked\n", True))
