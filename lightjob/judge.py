@@ -685,19 +685,22 @@ def deviation_lines(notes):
     level = 0
     fence = None
     for line in notes.replace("\r\n", "\n").split("\n"):
-        heading = HEADING_LINE.match(line) if fence is None else None
-        fence = fence_after(line, fence)
+        heading = HEADING_LINE.match(line)
+        marks, text = heading.groups() if heading else ("", "")
+        deeper = 0 < level < len(marks)
+        starts = text.lower() == "deviations" and not deeper
         indent = len(line) - len(line.lstrip())
-        if heading:
-            depth, title = len(heading.group(1)), heading.group(2).strip()
-            if not 0 < level < depth:
-                level = depth if title.lower() == "deviations" else 0
-                title = ""
+        if starts or (heading and fence is None):
+            title = text if deeper else ""
+            if not deeper:
+                level = len(marks) if starts else 0
+                fence = None
             bare = title != "" and is_deviation(title)
             if bare:
                 lines.append(title)
             indents = []
         elif level and line.strip():
+            fence = fence_after(line, fence)
             if bare:
                 lines.pop()
                 bare = False

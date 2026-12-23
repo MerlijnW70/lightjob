@@ -139,10 +139,22 @@ class NotesAndSpecTests(unittest.TestCase):
             ("# Deviations\n## R1\n# Deviations\nR2: y\n## \nR4: z\n", ["R1", "R2: y", "R4: z"]),
             (f"## Deviations\nR1: x\n{FENCE}sh\n# text\n{FENCE}\n## End\nz\n",
              ["R1: x", FENCE + "sh", "# text", FENCE]),
-            (f"{WIDE}\n{FENCE}\n## Deviations\na\n{WIDE} b\n## Deviations\nb\n{WIDER}\n## Deviations\nR9: c\n",
-             ["R9: c"]),
-            (f"~~~\n{FENCE}\n## Deviations\na\n~~~\n", []),
-            (f"{FENCE}x{FENCE} inline\n## Deviations\nR9: a\n", ["R9: a"]),
+            (f"## Deviations\n{WIDE}\n{FENCE}\n# a\n{WIDE} b\n# c\n~~~~\n{WIDER}\n## End\nz\n",
+             [WIDE, FENCE, "# a", WIDE + " b", "# c", "~~~~", WIDER]),
+            (f"## Deviations\n{FENCE}x{FENCE} inline\n## End\nz\n", [f"{FENCE}x{FENCE} inline"]),
+        ]
+        for notes, expected in cases:
+            self.assertEqual(deviation_lines(notes), expected, notes)
+
+    def test_r6_e8_a_broken_fence_does_not_hide_the_section(self):
+        section = f"## Deviations\nR3: not built.\n## Gate\n{FENCE}\nrun\n{FENCE}\n"
+        cases = [
+            (f"# Notes\n{FENCE}\nx\n{section}", ["R3: not built."]),
+            (f"# Notes\n{FENCE}\n{GATE}\nx\n{FENCE}\n{FENCE}\n{section}", ["R3: not built."]),
+            (f"## Deviations\nR3: not built.\n{FENCE}\n# run\n{FENCE}\nR4: late.\n## Gate\nz\n",
+             ["R3: not built.", FENCE, "# run", FENCE, "R4: late."]),
+            (f"~~~\n## Deviations\nR1: a\n{FENCE}\n### Deviations\n## Deviations\nR2: b\n### R3\nc\n# End\nz\n",
+             ["R1: a", FENCE, "### Deviations", "R2: b", "R3: c"]),
         ]
         for notes, expected in cases:
             self.assertEqual(deviation_lines(notes), expected, notes)
