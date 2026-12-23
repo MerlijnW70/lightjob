@@ -2,9 +2,9 @@ import fnmatch
 import re
 import subprocess
 import threading
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
-from . import context, judge
+from . import context, judge, mutants, mutharness
 from .store import LightjobError
 
 BLOB_LIMIT = 1024 * 1024
@@ -19,6 +19,7 @@ CODE_SPAN = re.compile(r"`([^`\n]*)`")
 DIGIT = re.compile(r"[0-9]")
 QUOTED = re.compile(r"'([^']+)'|\"([^\"]+)\"")
 BLOCK_NAME = re.compile(r"```(lightjob-[a-z]+)")
+SIBLING_FAULT = re.compile(r"sibling ([^:\s]+): ")
 SECTIONS = {"Requirements": "R", "Edge cases": "E"}
 SKIP_STEMS = {"lib", "main", "mod", "__init__"}
 RUST_TEST = judge.glob_regex("**/tests/*.rs")
@@ -55,7 +56,7 @@ BRACE_VARIANT = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:=(?!=)|,|\([^;{}]
 
 
 def spec_faults(repo, commit, text):
-    checks = (judge.parse_spec, judge.check_brief, judge.parse_evidence, judge.parse_merge,
+    checks = (judge.parse_spec, judge.check_brief, judge.parse_evidence, judge.parse_merge, judge.parse_env,
               lambda t: context.context_items(repo, commit, context.parse_context(t) or []))
     faults = []
     for check in checks:
@@ -63,6 +64,22 @@ def spec_faults(repo, commit, text):
             check(text)
         except LightjobError as exc:
             faults.append(str(exc))
+    return faults + sibling_faults(repo, text)
+
+
+def sibling_faults(repo, text):
+    try:
+        siblings = judge.parse_spec(text).siblings
+    except LightjobError:
+        return []
+    faults = []
+    for sibling in siblings:
+        name, commit = sibling["name"], sibling["commit"]
+        source = (Path(repo) / sibling["path"]).resolve()
+        if not source.is_dir():
+            faults.append(f"sibling {name}: {source} is not a directory")
+        elif judge.git(["rev-parse", "--verify", "--quiet", commit + "^{commit}"], source, check=False).returncode:
+            faults.append(f"sibling {name}: commit {commit!r} does not exist in {source}")
     return faults
 
 
@@ -175,15 +192,17 @@ def word(name):
 
 
 def fault_line(rows, message):
+    sibling = SIBLING_FAULT.match(message)
+    option = sibling and gate_option_line(rows, "sibling", sibling.group(1) + "=")
+    if option:
+        return option[0]
+    block = BLOCK_NAME.search(message)
+    fence = next((at for at, row in enumerate(rows) if block and row[1].startswith("```" + block.group(1))), None)
     for single, double in QUOTED.findall(message):
-        for number, line, _ in rows:
+        for number, line, _ in rows[fence:]:
             if (single or double) in line:
                 return number
-    block = BLOCK_NAME.search(message)
-    for number, line, _ in rows:
-        if block and line.startswith("```" + block.group(1)):
-            return number
-    return 1
+    return rows[fence][0] if fence else 1
 
 
 def vague_warnings(items):
@@ -280,6 +299,29 @@ def unittest_runs(tokens, path):
     return any(module_of(arg) == module or module_of(arg).startswith(module + ".") for arg in positional)
 
 
+def pytest_args(tokens):
+    if tokens and mutants.PYTEST_NAMES.fullmatch(mutants.basename_of(tokens[0])):
+        return tokens[1:]
+    at = next((i for i in range(1, len(tokens) - 1) if tokens[i:i + 2] == ["-m", "pytest"]), None)
+    return None if at is None else tokens[at + 2:]
+
+
+def pytest_selects(arg, path):
+    name, node, _ = arg.partition("::")
+    target = PurePosixPath(name.replace("\\", "/"))
+    file = PurePosixPath(path)
+    return target == file or not node and target in file.parents
+
+
+def pytest_runs(tokens, path):
+    args = pytest_args(tokens)
+    if args is None:
+        return False
+    positional = [arg for before, arg in zip(["", *args], args)
+                  if before not in mutharness.PYTEST_VALUE_FLAGS and not arg.startswith("-")]
+    return not positional or any(pytest_selects(arg, path) for arg in positional)
+
+
 def is_test_file(path):
     parts = path.split("/")
     python = fnmatch.fnmatchcase(parts[-1], "test_*.py") and "tests" in parts[:-1]
@@ -308,7 +350,7 @@ def runs(commands, path):
             elif path.endswith(".rs"):
                 ran = cargo_runs(tokens, PurePosixPath(path).stem)
             else:
-                ran = unittest_runs(tokens, path)
+                ran = unittest_runs(tokens, path) or pytest_runs(tokens, path)
             if ran:
                 return True
     return False
@@ -629,9 +671,9 @@ def option_warnings(rows):
     return found
 
 
-def gate_option_line(rows, key):
+def gate_option_line(rows, key, value=""):
     block = None
-    pattern = re.compile(r"\s*" + re.escape(key) + r":\s*")
+    pattern = re.compile(r"\s*" + re.escape(key) + r":\s*" + re.escape(value))
     for number, line, _ in rows:
         if judge.FENCE_LINE.match(line):
             block = None if block else line.strip().strip("`").strip()
