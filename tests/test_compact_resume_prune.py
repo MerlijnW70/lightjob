@@ -9,6 +9,7 @@ from lightjob.store import write_atomic
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_drafts_pause import DraftCase
+from test_fast_prune import OwnTime
 
 
 def plant_draft(folder, name, value, raw=None):
@@ -141,7 +142,7 @@ class PruneDraftsTests(DraftCase):
         work.mkdir(parents=True)
         (work / "a.bin").write_bytes(b"abc")
         ticks = iter([0.0])
-        with mock.patch("lightjob.jobs.time.monotonic", side_effect=lambda: next(ticks, 5.0)):
+        with mock.patch("lightjob.jobs.time", OwnTime(monotonic=lambda: next(ticks, 5.0))):
             stopped = self.app.prune(budget=1.0)
         self.assertEqual((stopped["stopped"], stopped["remaining"]), (True, 1))
         self.assertNotIn("drafts", stopped)

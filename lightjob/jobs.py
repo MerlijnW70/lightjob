@@ -10,11 +10,14 @@ import tempfile
 import threading
 import time
 import traceback
+from contextlib import suppress
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 
 from . import context, inspecting, judge, lint, merging
-from .store import LightjobError, Store, read_json, sha256_bytes, sha256_file, write_atomic, write_json
+from .store import (LightjobError, Store, read_json, replace_with_retry, sha256_bytes, sha256_file, write_atomic,
+                    write_json)
 
 
 RULES = (
@@ -136,6 +139,14 @@ def update_status(path, **fields):
     status = read_status(path)
     if status is not None:
         write_atomic(path, json.dumps({**status, **fields}).encode("utf-8"))
+
+
+def locked(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        with self.store.lock():
+            return method(self, *args, **kwargs)
+    return run
 
 
 class Lightjob:
@@ -313,6 +324,7 @@ class Lightjob:
                  for n in reversed(notes[-NOTE_WINDOW:])]
         return shown, len(notes) - len(shown)
 
+    @locked
     def question(self, job_id, text):
         job = self._unpaid_job(job_id)
         questions = job.setdefault("questions", [])
@@ -326,17 +338,29 @@ class Lightjob:
         text = _text(text, "text")
         if (spec is None) != (commit is None):
             raise LightjobError("spec and commit go together: give both for a new spec version, or neither")
+        self._unanswered(job, question)
+        if spec is None:
+            return self._save_answer(job["id"], question, text, None)
+        version = self.check_spec(Path(job["repo"]), commit, spec)
+        warnings = self.warnings(Path(job["repo"]), version)
+        return {**self._save_answer(job["id"], question, text, version), "warnings": warnings}
+
+    @staticmethod
+    def _unanswered(job, question):
         record = next((q for q in job.get("questions", []) if q["id"] == question), None)
         if record is None:
             raise LightjobError(f"job {job['id']} has no question {question!r}")
         if record["answer"] is not None:
             raise LightjobError(f"question {question} of job {job['id']} is already answered")
+        return record
+
+    @locked
+    def _save_answer(self, job_id, question, text, version):
+        job = self._unpaid_job(job_id)
+        record = self._unanswered(job, question)
         versions = self.versions(job)
         answer = {"text": text, "answered": now(), "version": len(versions)}
-        warnings = None
-        if spec is not None:
-            version = self.check_spec(Path(job["repo"]), commit, spec)
-            warnings = self.warnings(Path(job["repo"]), version)
+        if version is not None:
             job["versions"] = [*versions, version]
             job["commit"] = version["commit"]
             job["spec"] = {key: version[key] for key in SPEC_KEYS}
@@ -344,10 +368,7 @@ class Lightjob:
             (self.store.job_dir(job["id"]) / "mutants.json").unlink(missing_ok=True)
         record["answer"] = answer
         self.store.save_job(job)
-        result = {"job": job["id"], "question": record, "version": answer["version"]}
-        if warnings is not None:
-            result["warnings"] = warnings
-        return result
+        return {"job": job["id"], "question": record, "version": answer["version"]}
 
     def _unpaid_job(self, job_id):
         job = self._open_job(job_id)
@@ -378,6 +399,11 @@ class Lightjob:
 
 
     def close(self, job_id, reason, paused=False):
+        summary = self._save_close(job_id, reason, paused)
+        return {**summary, **self._free_warm(summary["id"])}
+
+    @locked
+    def _save_close(self, job_id, reason, paused):
         job = self.store.load_job(str(job_id))
         self._not_judging(job)
         reason = _text(reason, "reason")
@@ -390,8 +416,9 @@ class Lightjob:
         if paused:
             job["closed"]["paused"] = True
         self.store.save_job(job)
-        return {**self.summary(job), **self._free_warm(job["id"])}
+        return self.summary(job)
 
+    @locked
     def reopen(self, job_id):
         job = self.store.load_job(str(job_id))
         state = self.state(job)
@@ -593,7 +620,7 @@ class Lightjob:
         except LightjobError:
             return None
 
-    def _deliver_dir(self, job_id, directory, extra):
+    def _deliverable(self, job_id):
         job = self._unpaid_job(job_id)
         self._not_judging(job)
         limit = self._max_rounds(job)
@@ -602,6 +629,10 @@ class Lightjob:
                 f"job {job['id']} reached max-rounds ({limit}); escalate to the poster to close or raise "
                 "max-rounds via job_answer with a new spec version"
             )
+        return job
+
+    def _deliver_dir(self, job_id, directory, extra):
+        job = self._deliverable(job_id)
         source = Path(_text(directory, "dir")).resolve()
         if not source.is_dir():
             raise LightjobError(f"dir {source} is not a directory; give the delivery directory")
@@ -611,10 +642,16 @@ class Lightjob:
         if not (source / "notes.md").is_file():
             raise LightjobError(f"{source} has no notes.md; add one with what was built and any deviations")
 
-        n = len(job["deliveries"]) + 1
-        target = self.store.job_dir(job["id"]) / "deliveries" / str(n)
-        if target.exists():
-            raise LightjobError(f"{target} exists but job.json does not record it; move it away, then deliver")
+        fresh = self.store.job_dir(job["id"]) / "deliveries" / f".new-{secrets.token_hex(4)}"
+        try:
+            packed = {"sha256": self._pack(source, fresh), "source": str(source), **extra}
+            return self._save_delivery(job["id"], fresh, packed)
+        except BaseException:
+            self.remove_tree(fresh)
+            raise
+
+    @staticmethod
+    def _pack(source, target):
         files = target / "files"
         shutil.copytree(source, files)
         tar_path = target / "delivery.tar"
@@ -623,8 +660,18 @@ class Lightjob:
                 tar.add(path, arcname=path.relative_to(files).as_posix(), recursive=False)
         digest = sha256_file(tar_path)
         write_atomic(target / "delivery.sha256", f"{digest}  delivery.tar\n".encode("utf-8"))
-        delivery = {"n": n, "sha256": digest, "tar": str(tar_path), "files": str(files),
-                    "source": str(source), "delivered": now(), "version": len(self.versions(job)), **extra}
+        return digest
+
+    @locked
+    def _save_delivery(self, job_id, fresh, fields):
+        job = self._deliverable(job_id)
+        n = len(job["deliveries"]) + 1
+        target = fresh.with_name(str(n))
+        if target.exists():
+            replace_with_retry(target, fresh.with_name(f"{n}.unrecorded-{secrets.token_hex(4)}"))
+        replace_with_retry(fresh, target)
+        delivery = {"n": n, "tar": str(target / "delivery.tar"), "files": str(target / "files"),
+                    "delivered": now(), "version": len(self.versions(job)), **fields}
         job["deliveries"].append(delivery)
         self.store.save_job(job)
         return {"job": job["id"], "delivery": delivery, "clear_safe": True}
@@ -811,7 +858,8 @@ class Lightjob:
 
         def beat():
             while not stop.wait(seconds):
-                update_status(path, heartbeat=time.time())
+                with suppress(OSError):
+                    update_status(path, heartbeat=time.time())
 
         thread = threading.Thread(target=beat)
         thread.start()
@@ -833,6 +881,7 @@ class Lightjob:
         return code
 
 
+    @locked
     def verdict(self, job_id, passed, reason, answers):
         job = self._open_job(job_id)
         self._not_judging(job)
@@ -943,8 +992,13 @@ class Lightjob:
             payment = {"job": job["id"], "title": job["title"], "amount": job["bounty"],
                        "delivery": delivery["n"], "delivery_sha256": delivery["sha256"], "paid": now()}
             ledger = self.store.load_ledger()
-            ledger["payments"].append(payment)
-            self.store.save_ledger(ledger)
+            same = [p for p in ledger["payments"]
+                    if all(p.get(key) == payment[key] for key in ("job", "delivery_sha256"))]
+            if same:
+                payment = same[0]
+            else:
+                ledger["payments"].append(payment)
+                self.store.save_ledger(ledger)
             job["payment"] = payment
             job["merge_due"] = not any(m["merged"] for m in job.get("merges", []))
             self.store.save_job(job)
@@ -983,8 +1037,14 @@ class Lightjob:
         root.mkdir(exist_ok=True)
         attempt = Path(tempfile.mkdtemp(prefix=f"{len(merges) + 1}-", dir=root))
         result = merging.merge_delivery(job, delivery, committed.decode("utf-8", errors="replace"), attempt)
-        record = {"attempt": len(merges) + 1, "delivery": n, "delivery_sha256": delivery["sha256"],
-                  "spec_version": number, **result, "attempted": now()}
+        return self._save_merge(job["id"], {"delivery": n, "delivery_sha256": delivery["sha256"],
+                                            "spec_version": number, **result, "attempted": now()})
+
+    @locked
+    def _save_merge(self, job_id, fields):
+        job = self.store.load_job(job_id)
+        merges = job.get("merges", [])
+        record = {"attempt": len(merges) + 1, **fields}
         job["merges"] = [*merges, record]
         if record["merged"]:
             job["merge_due"] = False

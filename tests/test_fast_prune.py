@@ -1,4 +1,4 @@
-import json, os, queue, stat, tempfile, threading, unittest
+import json, os, queue, stat, tempfile, threading, time, unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -6,6 +6,14 @@ from unittest import mock
 from lightjob import merging, server
 from lightjob.jobs import Lightjob
 from lightjob.store import LightjobError, write_json
+
+
+class OwnTime:
+    def __init__(self, **own):
+        self.own, self.thread = own, threading.get_ident()
+
+    def __getattr__(self, name):
+        return self.own[name] if name in self.own and threading.get_ident() == self.thread else getattr(time, name)
 
 
 def fake_entry(path, *, is_dir=False, is_file=False, is_link=False, size=0, fail_stat=False):
@@ -102,7 +110,7 @@ class FastPruneUnitTests(unittest.TestCase):
                 with self.assertRaisesRegex(LightjobError, "budget must be a positive number"):
                     app.prune(budget=bad)
             ticks = iter([100.0, 100.5, 105.0])
-            with mock.patch("lightjob.jobs.time.monotonic", side_effect=lambda: next(ticks)):
+            with mock.patch("lightjob.jobs.time", OwnTime(monotonic=lambda: next(ticks))):
                 partial = app.prune(budget=5)
             self.assertEqual((partial["dirs"], partial["bytes"], partial["stopped"], partial["remaining"]), (1, 10, True, 2))
             done = app.prune(budget=60)

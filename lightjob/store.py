@@ -2,14 +2,15 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 REPLACE_SECONDS = 2.0
 LOCK_STALE_SECONDS = 60
-LOCK_TIMEOUT_SECONDS = 30.0
+LOCK_TIMEOUT_SECONDS = 75
 
 
 class LightjobError(Exception):
@@ -28,19 +29,22 @@ def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def replace_with_retry(source, target, replace, seconds):
+def retry_denied(action, seconds=REPLACE_SECONDS):
     deadline = time.monotonic() + seconds
     delay = 0.01
     while True:
         try:
-            replace(source, target)
-            return
+            return action()
         except PermissionError:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise
             time.sleep(min(delay, left))
             delay = min(delay * 2, 0.2)
+
+
+def replace_with_retry(source, target, replace=os.replace, seconds=REPLACE_SECONDS):
+    retry_denied(lambda: replace(source, target), seconds)
 
 
 def write_atomic(path, data, replace=os.replace, seconds=REPLACE_SECONDS):
@@ -66,6 +70,52 @@ def write_json(path, value):
 def read_json(path):
     with open(path, "r", encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def claim(path, token):
+    fd = retry_denied(lambda: os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(token)
+
+
+def read_bytes(path):
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def remove(path):
+    with suppress(FileNotFoundError):
+        retry_denied(lambda: os.unlink(path))
+
+
+def release(path, token):
+    with suppress(FileNotFoundError):
+        if retry_denied(lambda: read_bytes(path)) == token:
+            remove(path)
+
+
+def older(path, seconds):
+    try:
+        return time.time() - os.stat(path).st_mtime > seconds
+    except OSError:
+        return False
+
+
+def break_stale(path, stale):
+    guard, token = path.with_name(f"{path.name}.break"), secrets.token_hex().encode("ascii")
+    try:
+        claim(guard, token)
+    except FileExistsError:
+        if older(guard, stale):
+            remove(guard)
+        return False
+    try:
+        old = older(path, stale)
+        if old:
+            remove(path)
+        return old
+    finally:
+        release(guard, token)
 
 
 class Store:
@@ -94,11 +144,12 @@ class Store:
 
     def load_job(self, job_id):
         path = self.job_dir(job_id) / "job.json"
-        if not path.is_file():
+        try:
+            return retry_denied(lambda: read_json(path))
+        except FileNotFoundError:
             raise LightjobError(
                 f"job {job_id} does not exist under {self.root}; call job_status with no job to list jobs"
-            )
-        return read_json(path)
+            ) from None
 
     def save_job(self, job):
         write_json(self.job_dir(job["id"]) / "job.json", job)
@@ -107,9 +158,10 @@ class Store:
         return self.job_dir(job_id) / "reports" / f"{n}.json"
 
     def load_ledger(self):
-        if not self.ledger_path.is_file():
+        try:
+            return retry_denied(lambda: read_json(self.ledger_path))
+        except FileNotFoundError:
             return {"payments": []}
-        return read_json(self.ledger_path)
 
     def save_ledger(self, ledger):
         write_json(self.ledger_path, ledger)
@@ -117,24 +169,15 @@ class Store:
     @contextmanager
     def lock(self, name="state", timeout=LOCK_TIMEOUT_SECONDS, stale=LOCK_STALE_SECONDS):
         self.root.mkdir(parents=True, exist_ok=True)
-        path = self.root / f".{name}.lock"
+        path, token = self.root / f".{name}.lock", secrets.token_hex().encode("ascii")
         deadline = time.monotonic() + timeout
         delay = 0.01
         while True:
             try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.close(fd)
+                claim(path, token)
                 break
             except FileExistsError:
-                try:
-                    age = time.time() - path.stat().st_mtime
-                except FileNotFoundError:
-                    continue
-                if age > stale:
-                    try:
-                        path.unlink()
-                    except FileNotFoundError:
-                        pass
+                if older(path, stale) and break_stale(path, stale):
                     continue
                 left = deadline - time.monotonic()
                 if left <= 0:
@@ -144,4 +187,4 @@ class Store:
         try:
             yield
         finally:
-            path.unlink(missing_ok=True)
+            release(path, token)
